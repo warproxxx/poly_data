@@ -76,6 +76,7 @@ def _processed_df(df: pl.DataFrame, markets_df: pl.DataFrame) -> pl.DataFrame:
             "makerAmountFilled",
             "taker",
             "takerAsset",
+            "takerAssetId",
             "takerAmountFilled",
             "transactionHash",
         ]
@@ -91,11 +92,11 @@ def _processed_df(df: pl.DataFrame, markets_df: pl.DataFrame) -> pl.DataFrame:
 
     df = df.with_columns(
         [
-            pl.when(pl.col("takerAsset") == "USDC")
+            pl.when(pl.col("takerAssetId") == "0")
             .then(pl.lit("BUY"))
             .otherwise(pl.lit("SELL"))
             .alias("taker_direction"),
-            pl.when(pl.col("takerAsset") == "USDC")
+            pl.when(pl.col("takerAssetId") == "0")
             .then(pl.lit("SELL"))
             .otherwise(pl.lit("BUY"))
             .alias("maker_direction"),
@@ -105,20 +106,21 @@ def _processed_df(df: pl.DataFrame, markets_df: pl.DataFrame) -> pl.DataFrame:
     df = df.with_columns(
         [
             # Derive from the raw assetId (never null) so unknown markets stay null
-            # instead of leaking the literal "USDC" through polars three-valued logic.
+            # instead of leaking the literal "USDC" or corrupting amounts through
+            # polars three-valued null comparisons.
             pl.when(pl.col("makerAssetId") == "0")
             .then(pl.col("takerAsset"))
             .otherwise(pl.col("makerAsset"))
             .alias("nonusdc_side"),
-            pl.when(pl.col("takerAsset") == "USDC")
+            pl.when(pl.col("takerAssetId") == "0")
             .then(pl.col("takerAmountFilled"))
             .otherwise(pl.col("makerAmountFilled"))
             .alias("usd_amount"),
-            pl.when(pl.col("takerAsset") != "USDC")
+            pl.when(pl.col("takerAssetId") != "0")
             .then(pl.col("takerAmountFilled"))
             .otherwise(pl.col("makerAmountFilled"))
             .alias("token_amount"),
-            pl.when(pl.col("takerAsset") == "USDC")
+            pl.when(pl.col("takerAssetId") == "0")
             .then(pl.col("takerAmountFilled") / pl.col("makerAmountFilled"))
             .otherwise(pl.col("makerAmountFilled") / pl.col("takerAmountFilled"))
             .cast(pl.Float64)
@@ -219,7 +221,7 @@ def _match_marker(chunk: pl.DataFrame, last: dict) -> int | None:
     )
     if mask.is_empty():
         return None
-    return int(mask.row(0)[0])
+    return int(mask.row(-1)[0])
 
 
 def _accumulate(reader, target_rows: int):

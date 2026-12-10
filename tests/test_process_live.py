@@ -9,7 +9,7 @@ stay null instead of leaking a label.
 import polars as pl
 import pytest
 
-from update_utils.process_live import _processed_df, _read_last_line
+from update_utils.process_live import _match_marker, _processed_df, _read_last_line
 
 
 class TestReadLastLine:
@@ -101,8 +101,36 @@ def test_unknown_token_stays_null():
     out = _processed_df(df, _markets()).row(0, named=True)
     assert out["market_id"] is None
     assert out["nonusdc_side"] is None
+    assert out["maker_direction"] == "BUY"
+    assert out["taker_direction"] == "SELL"
+    assert out["usd_amount"] == pytest.approx(1.0)
+    assert out["token_amount"] == pytest.approx(2.0)
     # price is pure arithmetic, still computed even when the market is unknown
     assert out["price"] == pytest.approx(0.5)
+
+    # Symmetric unknown-market maker-SELL case (taker pays USDC, maker delivers token)
+    df_sell = _orders(makerAssetId="9999", makerAmountFilled=2_000_000,
+                      takerAssetId="0", takerAmountFilled=1_000_000)
+    out_sell = _processed_df(df_sell, _markets()).row(0, named=True)
+    assert out_sell["market_id"] is None
+    assert out_sell["nonusdc_side"] is None
+    assert out_sell["maker_direction"] == "SELL"
+    assert out_sell["taker_direction"] == "BUY"
+    assert out_sell["usd_amount"] == pytest.approx(1.0)
+    assert out_sell["token_amount"] == pytest.approx(2.0)
+    assert out_sell["price"] == pytest.approx(0.5)
+
+
+def test_match_marker_returns_last_row_when_tx_has_multiple_fills():
+    chunk = pl.DataFrame(
+        [
+            {"timestamp": 100, "transactionHash": "0xabc", "maker": "0xm", "taker": "0xt", "usd_amount": 1.0},
+            {"timestamp": 100, "transactionHash": "0xabc", "maker": "0xm", "taker": "0xt", "usd_amount": 2.0},
+            {"timestamp": 101, "transactionHash": "0xdef", "maker": "0xm2", "taker": "0xt2", "usd_amount": 3.0},
+        ]
+    )
+    marker = {"timestamp": 100, "transactionHash": "0xabc", "maker": "0xm", "taker": "0xt"}
+    assert _match_marker(chunk, marker) == 1
 
 
 def test_output_columns():
