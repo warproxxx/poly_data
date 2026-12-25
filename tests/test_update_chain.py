@@ -39,7 +39,7 @@ def _topic_addr(addr_40hex: str) -> str:
 
 def _make_log(side, token_id, maker_amt, taker_amt,
               maker="aa" * 20, taker="bb" * 20,
-              block_number=100, tx_hash="0x" + "cd" * 32):
+              block_number=100, log_index=7, tx_hash="0x" + "cd" * 32):
     data = abi_encode(
         _DATA_TYPES,
         [side, token_id, maker_amt, taker_amt, 0, b"\x00" * 32, b"\x00" * 32],
@@ -48,6 +48,7 @@ def _make_log(side, token_id, maker_amt, taker_amt,
         topics=["0xsig", "0xorderhash", _topic_addr(maker), _topic_addr(taker)],
         data="0x" + data.hex(),
         block_number=block_number,
+        log_index=log_index,
         transaction_hash=tx_hash,
     )
 
@@ -79,7 +80,7 @@ class TestDecodeLog:
     def test_maker_buys_side0(self):
         # side=0 -> maker pays USDC (makerAssetId "0"), receives the outcome token
         log = _make_log(side=0, token_id=12345, maker_amt=3_400_000, taker_amt=5_000_000)
-        ts, maker, maker_aid, maker_amt, taker, taker_aid, taker_amt, txh = _decode_log(
+        ts, maker, maker_aid, maker_amt, taker, taker_aid, taker_amt, txh, bn, li = _decode_log(
             log, {100: 1_700_000_000}
         )
         assert ts == 1_700_000_000
@@ -90,11 +91,13 @@ class TestDecodeLog:
         assert maker_amt == "3400000"
         assert taker_amt == "5000000"
         assert txh == "0x" + "cd" * 32
+        assert bn == 100
+        assert li == 7
 
     def test_maker_sells_side1(self):
         # side=1 -> maker gives the token, receives USDC (takerAssetId "0")
         log = _make_log(side=1, token_id=999, maker_amt=5_000_000, taker_amt=3_400_000)
-        _, _, maker_aid, _, _, taker_aid, _, _ = _decode_log(log, {100: 1})
+        _, _, maker_aid, _, _, taker_aid, _, _, _, _ = _decode_log(log, {100: 1})
         assert maker_aid == "999"
         assert taker_aid == "0"
 
@@ -279,3 +282,99 @@ class TestRunUpgradeCatchup:
         assert final_state["last_block"] == uc.V2_GENESIS_BLOCK + 101
         assert final_state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
         assert "backfill" not in final_state
+
+    def test_crash_after_final_catchup_checkpoint_does_not_restart_at_genesis(self, tmp_path, monkeypatch):
+        """Codex R1 P1: crashing after the final batch checkpoint (`next_block == to_block + 1`)
+        must promote exchanges to complete instead of restarting catch-up at V2_GENESIS_BLOCK."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n")
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 50,
+            "csv_bytes": out_csv.stat().st_size,
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+            "backfill": {
+                "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+                "next_block": uc.V2_GENESIS_BLOCK + 50,
+                "to_block": uc.V2_GENESIS_BLOCK + 49,
+            },
+        }))
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        recorded_queries = []
+
+        class FakeReceiver:
+            async def recv(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 69  # safe_height = +49 < start_block (+50)
+            async def stream(self, query, cfg):
+                recorded_queries.append((query.from_block, query.to_block))
+                return FakeReceiver()
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", FakeClient)
+        asyncio.run(uc._run())
+
+        assert recorded_queries == []
+        final_state = json.loads(cur_json.read_text())
+        assert final_state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
+        assert "backfill" not in final_state
+
+    def test_lagging_provider_preserves_original_boundary_and_never_marks_complete(self, tmp_path, monkeypatch):
+        """Codex R1 P1: if provider only covers blocks 0..20 while target boundary is 0..49,
+        progress must stop at 21 with to_block=49 preserved and exchanges NOT marked complete."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n")
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 50,
+            "csv_bytes": out_csv.stat().st_size,
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+        }))
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 40  # safe_height = +20 (lagging behind target +49!)
+            async def stream(self, query, cfg):
+                bn = uc.V2_GENESIS_BLOCK + 10
+                log = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=bn, log_index=3)
+                res = types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 21,
+                    data=types.SimpleNamespace(
+                        blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_000_000)],
+                        logs=[log],
+                    ),
+                )
+                return FakeReceiver([res])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", FakeClient)
+        asyncio.run(uc._run())
+
+        final_state = json.loads(cur_json.read_text())
+        assert final_state["exchanges"] == [uc.CTF_EXCHANGE_V2]
+        assert final_state["backfill"] == {
+            "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+            "next_block": uc.V2_GENESIS_BLOCK + 21,
+            "to_block": uc.V2_GENESIS_BLOCK + 49,
+        }

@@ -88,6 +88,8 @@ COLUMNS = [
     "takerAssetId",
     "takerAmountFilled",
     "transactionHash",
+    "blockNumber",
+    "logIndex",
 ]
 
 
@@ -217,6 +219,8 @@ def _decode_log(log, ts_by_block: dict) -> list:
         taker_asset_id = "0"
 
     bn = _as_int(log.block_number)
+    raw_li = getattr(log, "log_index", None)
+    li = _as_int(raw_li) if raw_li is not None else ""
     tx_hash = log.transaction_hash
     if not tx_hash.startswith("0x"):
         tx_hash = "0x" + tx_hash
@@ -230,6 +234,8 @@ def _decode_log(log, ts_by_block: dict) -> list:
         taker_asset_id,
         str(taker_amt),
         tx_hash,
+        bn,
+        li,
     ]
 
 
@@ -251,6 +257,7 @@ def _build_query(
             block=[BlockField.NUMBER, BlockField.TIMESTAMP],
             log=[
                 LogField.BLOCK_NUMBER,
+                LogField.LOG_INDEX,
                 LogField.TRANSACTION_HASH,
                 LogField.TOPIC0,
                 LogField.TOPIC1,
@@ -264,7 +271,11 @@ def _build_query(
 
 def _pending_backfill_plan(state: dict) -> Optional[dict]:
     """Return a resumable backfill plan for newly added exchanges (e.g. Neg Risk V2
-    and Exchange V3) when upgrading from an older single-contract cursor_state.json."""
+    and Exchange V3) when upgrading from an older single-contract cursor_state.json.
+
+    Preserves the original `to_block` boundary across restarts and handles the crash
+    window right after the final batch checkpoint (`next_block > to_block`) without
+    restarting catch-up at genesis."""
     start_block = state["last_block"]
     if start_block <= V2_GENESIS_BLOCK:
         return None
@@ -274,9 +285,9 @@ def _pending_backfill_plan(state: dict) -> Optional[dict]:
         return None
     bf = state.get("backfill")
     if isinstance(bf, dict) and set(bf.get("addresses") or []) == set(missing):
-        next_b = bf.get("next_block", V2_GENESIS_BLOCK)
-        to_b = bf.get("to_block", start_block - 1)
-        if isinstance(next_b, int) and isinstance(to_b, int) and next_b <= to_b:
+        next_b = bf.get("next_block")
+        to_b = bf.get("to_block")
+        if isinstance(next_b, int) and isinstance(to_b, int) and next_b >= V2_GENESIS_BLOCK and to_b >= V2_GENESIS_BLOCK:
             return {"addresses": missing, "from_block": next_b, "to_block": to_b}
     return {
         "addresses": missing,
@@ -295,12 +306,14 @@ async def _stream_range(
     addresses: Sequence[str],
     on_commit,
     label: str = "",
-) -> tuple[int, Optional[int], Optional[int]]:
+    write_extra_cols: bool = True,
+) -> tuple[int, Optional[int], Optional[int], int]:
     query = _build_query(from_block, to_block, addresses=addresses)
     receiver = await client.stream(query, StreamConfig())
 
     total = 0
     first_ts = last_ts = None
+    last_next_block = from_block
     prefix = f"{label} " if label else ""
     while True:
         res = await receiver.recv()
@@ -313,12 +326,17 @@ async def _stream_range(
         ts_by_block = {_as_int(b.number): _as_int(b.timestamp) for b in blocks}
 
         if logs:
-            writer.writerows([_decode_log(log, ts_by_block) for log in logs])
+            decoded = [_decode_log(log, ts_by_block) for log in logs]
+            if not write_extra_cols:
+                decoded = [r[:8] for r in decoded]
+            writer.writerows(decoded)
             out.flush()
             total += len(logs)
 
+        # Never advance past requested to_block + 1 even if provider sends a larger next_block
+        last_next_block = min(int(res.next_block), to_block + 1)
         committed_bytes = os.fstat(out.fileno()).st_size
-        on_commit(res.next_block, committed_bytes)
+        on_commit(last_next_block, committed_bytes)
 
         if ts_by_block:
             if first_ts is None:
@@ -328,10 +346,10 @@ async def _stream_range(
         else:
             reached = "       —             "
         print(
-            f"[{_now()}]   {prefix}reached {reached} UTC  block {res.next_block - 1:>10,}  "
+            f"[{_now()}]   {prefix}reached {reached} UTC  block {last_next_block - 1:>10,}  "
             f"events: {len(logs):>5}  total: {total:,}"
         )
-    return total, first_ts, last_ts
+    return total, first_ts, last_ts, last_next_block
 
 
 async def _run() -> None:
@@ -368,16 +386,25 @@ async def _run() -> None:
         return
 
     new_file = not os.path.isfile(OUTPUT_FILE)
+    write_extra_cols = True
     if new_file:
         with open(OUTPUT_FILE, "w", newline="") as f:
             csv.writer(f).writerow(COLUMNS)
-    elif committed_bytes is not None:
-        # Drop any rows written past the last committed batch (interrupted run),
-        # so resuming from start_block can't duplicate them. Shrink only.
-        size = os.path.getsize(OUTPUT_FILE)
-        if size > committed_bytes:
-            os.truncate(OUTPUT_FILE, committed_bytes)
-            print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
+    else:
+        if committed_bytes is not None:
+            # Drop any rows written past the last committed batch (interrupted run),
+            # so resuming from start_block can't duplicate them. Shrink only.
+            size = os.path.getsize(OUTPUT_FILE)
+            if size > committed_bytes:
+                os.truncate(OUTPUT_FILE, committed_bytes)
+                print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
+        # Preserve legacy 8-column header alignment when appending to an existing pre-v2 CSV
+        try:
+            with open(OUTPUT_FILE, "r", newline="") as hf:
+                hdr = next(csv.reader(hf), [])
+            write_extra_cols = ("blockNumber" in hdr and "logIndex" in hdr)
+        except Exception:
+            write_extra_cols = True
 
     total = 0
     first_ts = last_ts = None
@@ -385,17 +412,20 @@ async def _run() -> None:
     writer = csv.writer(out)
     try:
         # If upgrading from a single-contract cursor (CTF V2 only), catch up
-        # Neg Risk V2 & Exchange V3 up to start_block - 1 without duplicating CTF V2.
+        # Neg Risk V2 & Exchange V3 up to the original target boundary without duplicating CTF V2.
+        backfill_complete = backfill_plan is None
         if backfill_plan is not None:
             bf_addrs = backfill_plan["addresses"]
             bf_from = backfill_plan["from_block"]
-            bf_to = min(backfill_plan["to_block"], safe_height)
+            target_to = backfill_plan["to_block"]
+            bf_to = min(target_to, safe_height)
+            delivered_next = bf_from
             if bf_from <= bf_to:
                 print(
                     f"[{_now()}] Catching up {len(bf_addrs)} newly added exchange(s) "
-                    f"from block {bf_from:,} → {bf_to:,}"
+                    f"from block {bf_from:,} → {bf_to:,} (target boundary {target_to:,})"
                 )
-                bf_total, bf_first, bf_last = await _stream_range(
+                bf_total, bf_first, bf_last, delivered_next = await _stream_range(
                     client,
                     writer,
                     out,
@@ -403,11 +433,12 @@ async def _run() -> None:
                     to_block=bf_to,
                     addresses=bf_addrs,
                     label="[catchup]",
+                    write_extra_cols=write_extra_cols,
                     on_commit=lambda nb, cb: _save_cursor(
                         start_block,
                         cb,
                         exchanges=covered,
-                        backfill={"addresses": bf_addrs, "next_block": nb, "to_block": bf_to},
+                        backfill={"addresses": bf_addrs, "next_block": nb, "to_block": target_to},
                     ),
                 )
                 total += bf_total
@@ -415,22 +446,34 @@ async def _run() -> None:
                     first_ts = bf_first if first_ts is None else min(first_ts, bf_first)
                 if bf_last is not None:
                     last_ts = bf_last if last_ts is None else max(last_ts, bf_last)
-            covered = list(EXCHANGE_CONTRACTS)
-            _save_cursor(
-                start_block,
-                os.fstat(out.fileno()).st_size,
-                exchanges=covered,
-                backfill=None,
-            )
+            # Only clear backfill & mark all exchanges covered once the FULL original target boundary
+            # has actually been delivered by the provider (never when safe_height < target_to or stream stops early).
+            if delivered_next > target_to:
+                covered = list(EXCHANGE_CONTRACTS)
+                backfill_complete = True
+                _save_cursor(
+                    start_block,
+                    os.fstat(out.fileno()).st_size,
+                    exchanges=covered,
+                    backfill=None,
+                )
+            else:
+                _save_cursor(
+                    start_block,
+                    os.fstat(out.fileno()).st_size,
+                    exchanges=covered,
+                    backfill={"addresses": bf_addrs, "next_block": delivered_next, "to_block": target_to},
+                )
 
-        if start_block <= safe_height:
-            main_total, main_first, main_last = await _stream_range(
+        if backfill_complete and start_block <= safe_height:
+            main_total, main_first, main_last, _ = await _stream_range(
                 client,
                 writer,
                 out,
                 from_block=start_block,
                 to_block=safe_height,
                 addresses=EXCHANGE_CONTRACTS,
+                write_extra_cols=write_extra_cols,
                 on_commit=lambda nb, cb: _save_cursor(
                     nb,
                     cb,

@@ -140,3 +140,36 @@ def test_dual_id_v3_position_ids_join_without_duplication():
     assert rows[0]["market_id"] == "mktDual" and rows[0]["nonusdc_side"] == "token1"
     assert rows[1]["market_id"] == "mktDual" and rows[1]["nonusdc_side"] == "token2"
     assert rows[2]["market_id"] == "mktPureV3" and rows[2]["nonusdc_side"] == "token1"
+
+
+def test_resume_uses_block_and_log_index_without_replaying_repeated_tx_counterparty(tmp_path, monkeypatch):
+    """Codex R1 P1: repeated `(timestamp, transactionHash, maker, taker)` fills in the same tx
+    must resume cleanly by `(blockNumber, logIndex)` with zero replayed fills."""
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xtx1,90000001,5\n"
+        "1780000000,0xm,0,3000000,0xt,1001,6000000,0xtx1,90000001,9\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    plive.process_live()
+    assert len(pl.read_csv(trades_csv)) == 2
+
+    # Append one brand-new fill in the SAME tx with the SAME maker/taker at logIndex=12
+    with open(orders_csv, "a") as f:
+        f.write("1780000000,0xm,0,5000000,0xt,1001,10000000,0xtx1,90000001,12\n")
+
+    plive.process_live()
+    out = pl.read_csv(trades_csv)
+    assert len(out) == 3  # zero replayed fills!
+    assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])

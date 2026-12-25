@@ -9,6 +9,7 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
+import json
 import os
 import sys
 
@@ -21,6 +22,7 @@ from poly_utils.utils import get_lean_markets, update_missing_tokens
 
 ORDERS_CSV = "data/orderFilled.csv"
 TRADES_CSV = "processed/trades.csv"
+PROCESS_CURSOR_FILE = "processed/process_cursor.json"
 
 # Chunk size for streaming the orders CSV through the join.
 # Default 0 = chunking disabled (load everything in one pass).
@@ -186,7 +188,28 @@ def _read_last_line(path: str) -> str:
         return buf.rstrip(b"\r\n").decode("utf-8", errors="replace")
 
 
+def _save_process_cursor(marker: dict) -> None:
+    os.makedirs(os.path.dirname(PROCESS_CURSOR_FILE) or ".", exist_ok=True)
+    tmp = PROCESS_CURSOR_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(marker, f)
+    os.replace(tmp, PROCESS_CURSOR_FILE)
+
+
 def _last_processed_marker():
+    if os.path.isfile(PROCESS_CURSOR_FILE) and os.path.exists(TRADES_CSV):
+        try:
+            with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict) and (
+                (saved.get("blockNumber") is not None and saved.get("logIndex") is not None)
+                or saved.get("transactionHash")
+            ):
+                if saved.get("timestamp") is not None:
+                    saved["timestamp"] = pd.to_datetime(saved["timestamp"])
+                return saved
+        except Exception:
+            pass
     if not os.path.exists(TRADES_CSV):
         return None
     last_line = _read_last_line(TRADES_CSV).strip()
@@ -231,16 +254,36 @@ def _discover_missing_tokens(markets_df: pl.DataFrame) -> None:
 
 
 def _match_marker(chunk: pl.DataFrame, last: dict) -> int | None:
-    """Return the row index in `chunk` matching the last-processed marker, or None."""
-    mask = chunk.with_row_index().filter(
+    """Return the row index in `chunk` matching the last-processed marker, or None.
+
+    Prefers the globally unique `(blockNumber, logIndex)` key whenever present so
+    repeated `(transactionHash, maker, taker)` fills in the same transaction never
+    replay committed rows. On legacy 8-column CSVs without `blockNumber`/`logIndex`,
+    matches the LAST occurrence in the chunk (never the first)."""
+    if (
+        last.get("blockNumber") is not None
+        and last.get("logIndex") is not None
+        and "blockNumber" in chunk.columns
+        and "logIndex" in chunk.columns
+    ):
+        mask = chunk.with_row_index().filter(
+            (pl.col("blockNumber") == int(last["blockNumber"]))
+            & (pl.col("logIndex") == int(last["logIndex"]))
+        )
+        if mask.is_empty():
+            return None
+        return int(mask.row(-1)[0])
+
+    cond = (
         (pl.col("timestamp") == last["timestamp"])
         & (pl.col("transactionHash") == last["transactionHash"])
         & (pl.col("maker") == last["maker"])
         & (pl.col("taker") == last["taker"])
     )
+    mask = chunk.with_row_index().filter(cond)
     if mask.is_empty():
         return None
-    return int(mask.row(0)[0])
+    return int(mask.row(-1)[0])
 
 
 def _accumulate(reader, target_rows: int):
@@ -315,26 +358,77 @@ def process_live() -> None:
     resumed = last is None
     total_written = 0
     first_write = not os.path.isfile(TRADES_CSV)
+    rows_seen = 0
 
     while True:
         chunk = _accumulate(reader, target_per_chunk)
         if chunk is None:
             break
+        chunk_len = len(chunk)
         chunk = chunk.with_columns(
             pl.from_epoch(pl.col("timestamp"), time_unit="s").alias("timestamp")
         )
         if not resumed:
-            marker_idx = _match_marker(chunk, last)
-            if marker_idx is None:
-                continue  # marker not in this chunk, skip entirely
-            chunk = chunk.slice(marker_idx + 1)
-            resumed = True
-            if chunk.is_empty():
-                continue
+            target_offset = last.get("orders_rows_processed")
+            if (
+                isinstance(target_offset, int)
+                and target_offset > 0
+                and (last.get("blockNumber") is None or "blockNumber" not in chunk.columns)
+            ):
+                if rows_seen + chunk_len < target_offset:
+                    rows_seen += chunk_len
+                    continue
+                marker_idx = target_offset - rows_seen - 1
+                if 0 <= marker_idx < chunk_len:
+                    row_at = chunk.row(marker_idx, named=True)
+                    if (
+                        row_at.get("transactionHash") == last.get("transactionHash")
+                        and row_at.get("maker") == last.get("maker")
+                        and row_at.get("taker") == last.get("taker")
+                    ):
+                        chunk = chunk.slice(marker_idx + 1)
+                        resumed = True
+                        rows_seen += chunk_len
+                        if chunk.is_empty():
+                            continue
+                    else:
+                        marker_idx = _match_marker(chunk, last)
+                        rows_seen += chunk_len
+                        if marker_idx is None:
+                            continue
+                        chunk = chunk.slice(marker_idx + 1)
+                        resumed = True
+                        if chunk.is_empty():
+                            continue
+            else:
+                marker_idx = _match_marker(chunk, last)
+                rows_seen += chunk_len
+                if marker_idx is None:
+                    continue  # marker not in this chunk, skip entirely
+                chunk = chunk.slice(marker_idx + 1)
+                resumed = True
+                if chunk.is_empty():
+                    continue
+        else:
+            rows_seen += chunk_len
+
+        last_src = chunk.row(-1, named=True)
         trades_chunk = _processed_df(chunk, markets_df)
         _write_chunk(trades_chunk, first_write=first_write)
         first_write = False
         total_written += len(trades_chunk)
+        cursor_payload = {
+            "timestamp": str(last_src["timestamp"]),
+            "transactionHash": str(last_src["transactionHash"]),
+            "maker": str(last_src["maker"]),
+            "taker": str(last_src["taker"]),
+            "orders_rows_processed": rows_seen,
+        }
+        if last_src.get("blockNumber") is not None and str(last_src.get("blockNumber")) != "":
+            cursor_payload["blockNumber"] = int(last_src["blockNumber"])
+        if last_src.get("logIndex") is not None and str(last_src.get("logIndex")) != "":
+            cursor_payload["logIndex"] = int(last_src["logIndex"])
+        _save_process_cursor(cursor_payload)
         if CHUNK_SIZE > 0:
             print(f"  +{len(trades_chunk):,} rows  (total: {total_written:,})")
 
