@@ -1,16 +1,22 @@
 """
-Polymarket CTF Exchange V2 OrderFilled event reader (HyperSync).
+Polymarket On-Chain OrderFilled Event Reader (HyperSync — CTF V2, Neg Risk V2, Exchange V3).
 
-Streams OrderFilled logs from the CTF Exchange V2 contract on Polygon via
-Envio's HyperSync and writes them to data/orderFilled.csv with v1-compatible
-columns so process_live.py can stay close to its original form:
+Streams OrderFilled logs across ALL THREE active Polymarket exchange contracts on Polygon
+via Envio's HyperSync and writes them to data/orderFilled.csv with v1-compatible columns
+so process_live.py and downstream notebooks work unchanged:
 
     timestamp, maker, makerAssetId, makerAmountFilled,
     taker, takerAssetId, takerAmountFilled, transactionHash
 
+Tracked contracts (all three emit the identical OrderFilled signature and ABI):
+  - CTF Exchange V2:      0xe111180000d2663c0091e4f400237545b87b996b
+  - Neg Risk Exchange V2: 0xe2222d279d744050d28e00520010520000310f59
+  - Exchange V3:          0xe3333700ca9d93003f00f0f71f8515005f6c00aa
+
 HyperSync returns block timestamps inline with logs, so there's no separate
-eth_getBlock pass. Cursor (last block scanned) is persisted in
-data/cursor_state.json.
+eth_getBlock pass. Cursor state is persisted atomically in data/cursor_state.json.
+Upgrading from an older single-contract cursor automatically catches up newly added
+contracts (Neg Risk V2 & Exchange V3) up to the saved cursor before resuming all three.
 """
 
 import asyncio
@@ -19,6 +25,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from typing import Iterable, Optional, Sequence
 
 import hypersync
 from dotenv import load_dotenv
@@ -36,12 +43,24 @@ from hypersync import (
 
 load_dotenv()
 
-# Polymarket CTF Exchange V2 on Polygon (deployed 2026-03-31).
-# Migration from v1 occurred on 2026-04-28.
+# Polymarket Polygon exchange contracts (all share the exact same OrderFilled ABI):
+# - CTF Exchange V2 & Neg Risk Exchange V2: deployed 2026-03-31, migration 2026-04-28
+# - Exchange V3 (Protocol V2): canary Oct 2026, primary migration Nov 2026
 CTF_EXCHANGE_V2 = "0xe111180000d2663c0091e4f400237545b87b996b"
+NEGRISK_EXCHANGE_V2 = "0xe2222d279d744050d28e00520010520000310f59"
+EXCHANGE_V3 = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa"
+
+EXCHANGE_CONTRACTS = (
+    CTF_EXCHANGE_V2,
+    NEGRISK_EXCHANGE_V2,
+    EXCHANGE_V3,
+)
+EXCHANGE_ADDRESSES = frozenset(EXCHANGE_CONTRACTS)
+
 V2_GENESIS_BLOCK = 84_902_353
 
 # OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)
+# Identical topic0 & ABI across CTF V2, Neg Risk V2, and Exchange V3:
 # 3 indexed params (orderHash, maker, taker) + 7 in data.
 ORDERFILLED_TOPIC = "0x" + keccak(
     text=(
@@ -72,10 +91,26 @@ COLUMNS = [
 ]
 
 
-def _load_cursor():
-    """Return (last_block, csv_bytes). csv_bytes is the orderFilled.csv size
-    after the last committed batch, used to truncate any rows from an
-    interrupted batch on resume. None for legacy/missing state."""
+def _normalize_exchanges(addresses: Optional[Iterable[str]]) -> list[str]:
+    if not addresses:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for a in addresses:
+        s = str(a).strip().lower()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _load_cursor_state() -> dict:
+    """Load full cursor state (last_block, csv_bytes, covered exchanges, pending backfill).
+
+    Legacy cursor_state.json files without an `exchanges` key were written when only
+    CTF_EXCHANGE_V2 was queried, so we treat their covered set as `[CTF_EXCHANGE_V2]`
+    and automatically catch up Neg Risk V2 + Exchange V3 up to `last_block - 1`.
+    """
     if os.path.isfile(CURSOR_FILE):
         try:
             with open(CURSOR_FILE) as f:
@@ -83,18 +118,58 @@ def _load_cursor():
             last = state.get("last_block")
             if isinstance(last, int) and last >= V2_GENESIS_BLOCK:
                 cb = state.get("csv_bytes")
-                return last, (cb if isinstance(cb, int) else None)
+                raw_ex = state.get("exchanges")
+                if isinstance(raw_ex, list) and raw_ex:
+                    covered = _normalize_exchanges(raw_ex)
+                else:
+                    # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
+                    covered = [CTF_EXCHANGE_V2]
+                bf = state.get("backfill")
+                if not isinstance(bf, dict):
+                    bf = None
+                return {
+                    "last_block": last,
+                    "csv_bytes": cb if isinstance(cb, int) else None,
+                    "exchanges": covered,
+                    "backfill": bf,
+                }
         except Exception:
             pass
-    return V2_GENESIS_BLOCK, None
+    return {
+        "last_block": V2_GENESIS_BLOCK,
+        "csv_bytes": None,
+        "exchanges": list(EXCHANGE_CONTRACTS),
+        "backfill": None,
+    }
 
 
-def _save_cursor(next_block: int, csv_bytes: int) -> None:
+def _load_cursor():
+    """Return (last_block, csv_bytes). csv_bytes is the orderFilled.csv size
+    after the last committed batch, used to truncate any rows from an
+    interrupted batch on resume. None for legacy/missing state."""
+    state = _load_cursor_state()
+    return state["last_block"], state["csv_bytes"]
+
+
+def _save_cursor(
+    next_block: int,
+    csv_bytes: int,
+    *,
+    exchanges: Optional[Sequence[str]] = None,
+    backfill: Optional[dict] = None,
+) -> None:
     """Persist the cursor atomically (write-temp + os.replace) so an interrupt
     mid-write can't corrupt it into a genesis re-backfill."""
+    payload: dict = {
+        "last_block": next_block,
+        "csv_bytes": csv_bytes,
+        "exchanges": _normalize_exchanges(exchanges or EXCHANGE_CONTRACTS),
+    }
+    if backfill is not None:
+        payload["backfill"] = backfill
     tmp = CURSOR_FILE + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"last_block": next_block, "csv_bytes": csv_bytes}, f)
+        json.dump(payload, f)
     os.replace(tmp, CURSOR_FILE)
 
 
@@ -158,13 +233,17 @@ def _decode_log(log, ts_by_block: dict) -> list:
     ]
 
 
-def _build_query(from_block: int, to_block: int) -> Query:
+def _build_query(
+    from_block: int,
+    to_block: int,
+    addresses: Sequence[str] = EXCHANGE_CONTRACTS,
+) -> Query:
     return Query(
         from_block=from_block,
         to_block=to_block + 1,  # HyperSync to_block is exclusive
         logs=[
             LogSelection(
-                address=[CTF_EXCHANGE_V2],
+                address=list(addresses),
                 topics=[[ORDERFILLED_TOPIC]],
             )
         ],
@@ -183,6 +262,78 @@ def _build_query(from_block: int, to_block: int) -> Query:
     )
 
 
+def _pending_backfill_plan(state: dict) -> Optional[dict]:
+    """Return a resumable backfill plan for newly added exchanges (e.g. Neg Risk V2
+    and Exchange V3) when upgrading from an older single-contract cursor_state.json."""
+    start_block = state["last_block"]
+    if start_block <= V2_GENESIS_BLOCK:
+        return None
+    covered = set(state.get("exchanges") or [])
+    missing = [a for a in EXCHANGE_CONTRACTS if a not in covered]
+    if not missing:
+        return None
+    bf = state.get("backfill")
+    if isinstance(bf, dict) and set(bf.get("addresses") or []) == set(missing):
+        next_b = bf.get("next_block", V2_GENESIS_BLOCK)
+        to_b = bf.get("to_block", start_block - 1)
+        if isinstance(next_b, int) and isinstance(to_b, int) and next_b <= to_b:
+            return {"addresses": missing, "from_block": next_b, "to_block": to_b}
+    return {
+        "addresses": missing,
+        "from_block": V2_GENESIS_BLOCK,
+        "to_block": start_block - 1,
+    }
+
+
+async def _stream_range(
+    client,
+    writer,
+    out,
+    *,
+    from_block: int,
+    to_block: int,
+    addresses: Sequence[str],
+    on_commit,
+    label: str = "",
+) -> tuple[int, Optional[int], Optional[int]]:
+    query = _build_query(from_block, to_block, addresses=addresses)
+    receiver = await client.stream(query, StreamConfig())
+
+    total = 0
+    first_ts = last_ts = None
+    prefix = f"{label} " if label else ""
+    while True:
+        res = await receiver.recv()
+        if res is None:
+            break
+
+        blocks = res.data.blocks or []
+        logs = res.data.logs or []
+
+        ts_by_block = {_as_int(b.number): _as_int(b.timestamp) for b in blocks}
+
+        if logs:
+            writer.writerows([_decode_log(log, ts_by_block) for log in logs])
+            out.flush()
+            total += len(logs)
+
+        committed_bytes = os.fstat(out.fileno()).st_size
+        on_commit(res.next_block, committed_bytes)
+
+        if ts_by_block:
+            if first_ts is None:
+                first_ts = min(ts_by_block.values())
+            last_ts = max(ts_by_block.values())
+            reached = _fmt_ts(last_ts)
+        else:
+            reached = "       —             "
+        print(
+            f"[{_now()}]   {prefix}reached {reached} UTC  block {res.next_block - 1:>10,}  "
+            f"events: {len(logs):>5}  total: {total:,}"
+        )
+    return total, first_ts, last_ts
+
+
 async def _run() -> None:
     if not os.path.isdir(OUTPUT_DIR):
         os.makedirs(OUTPUT_DIR)
@@ -199,15 +350,20 @@ async def _run() -> None:
     client = hypersync.HypersyncClient(ClientConfig(url=url, bearer_token=token))
 
     print(f"[{_now()}] HyperSync: {url} (with token)")
+    print(f"[{_now()}] Tracking {len(EXCHANGE_CONTRACTS)} exchanges: CTF V2, Neg Risk V2, Exchange V3")
 
     height = await client.get_height()
     safe_height = height - CONFIRMATIONS
-    start_block, committed_bytes = _load_cursor()
+    state = _load_cursor_state()
+    start_block = state["last_block"]
+    committed_bytes = state["csv_bytes"]
+    covered = list(state["exchanges"])
+    backfill_plan = _pending_backfill_plan(state)
 
     print(f"[{_now()}] Archive height: {height:,}  (safe: {safe_height:,} after {CONFIRMATIONS} confs)")
     print(f"[{_now()}] Resuming from block {start_block:,}")
 
-    if start_block > safe_height:
+    if start_block > safe_height and backfill_plan is None:
         print(f"[{_now()}] Already up to date.")
         return
 
@@ -223,47 +379,69 @@ async def _run() -> None:
             os.truncate(OUTPUT_FILE, committed_bytes)
             print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
 
-    query = _build_query(start_block, safe_height)
-    receiver = await client.stream(query, StreamConfig())
-
     total = 0
     first_ts = last_ts = None
     out = open(OUTPUT_FILE, "a", newline="")
     writer = csv.writer(out)
     try:
-        while True:
-            res = await receiver.recv()
-            if res is None:
-                break
-
-            blocks = res.data.blocks or []
-            logs = res.data.logs or []
-
-            ts_by_block = {_as_int(b.number): _as_int(b.timestamp) for b in blocks}
-
-            if logs:
-                writer.writerows([_decode_log(log, ts_by_block) for log in logs])
-                out.flush()
-                total += len(logs)
-
-            # Commit the batch atomically: the cursor records both the next block
-            # and the exact CSV size, so the two can never drift on interrupt.
-            committed_bytes = os.fstat(out.fileno()).st_size
-            _save_cursor(res.next_block, committed_bytes)
-
-            # Report the on-chain time we've reached (from block timestamps), not
-            # the opaque block number.
-            if ts_by_block:
-                if first_ts is None:
-                    first_ts = min(ts_by_block.values())
-                last_ts = max(ts_by_block.values())
-                reached = _fmt_ts(last_ts)
-            else:
-                reached = "       —             "
-            print(
-                f"[{_now()}]   reached {reached} UTC  block {res.next_block - 1:>10,}  "
-                f"events: {len(logs):>5}  total: {total:,}"
+        # If upgrading from a single-contract cursor (CTF V2 only), catch up
+        # Neg Risk V2 & Exchange V3 up to start_block - 1 without duplicating CTF V2.
+        if backfill_plan is not None:
+            bf_addrs = backfill_plan["addresses"]
+            bf_from = backfill_plan["from_block"]
+            bf_to = min(backfill_plan["to_block"], safe_height)
+            if bf_from <= bf_to:
+                print(
+                    f"[{_now()}] Catching up {len(bf_addrs)} newly added exchange(s) "
+                    f"from block {bf_from:,} → {bf_to:,}"
+                )
+                bf_total, bf_first, bf_last = await _stream_range(
+                    client,
+                    writer,
+                    out,
+                    from_block=bf_from,
+                    to_block=bf_to,
+                    addresses=bf_addrs,
+                    label="[catchup]",
+                    on_commit=lambda nb, cb: _save_cursor(
+                        start_block,
+                        cb,
+                        exchanges=covered,
+                        backfill={"addresses": bf_addrs, "next_block": nb, "to_block": bf_to},
+                    ),
+                )
+                total += bf_total
+                if bf_first is not None:
+                    first_ts = bf_first if first_ts is None else min(first_ts, bf_first)
+                if bf_last is not None:
+                    last_ts = bf_last if last_ts is None else max(last_ts, bf_last)
+            covered = list(EXCHANGE_CONTRACTS)
+            _save_cursor(
+                start_block,
+                os.fstat(out.fileno()).st_size,
+                exchanges=covered,
+                backfill=None,
             )
+
+        if start_block <= safe_height:
+            main_total, main_first, main_last = await _stream_range(
+                client,
+                writer,
+                out,
+                from_block=start_block,
+                to_block=safe_height,
+                addresses=EXCHANGE_CONTRACTS,
+                on_commit=lambda nb, cb: _save_cursor(
+                    nb,
+                    cb,
+                    exchanges=EXCHANGE_CONTRACTS,
+                ),
+            )
+            total += main_total
+            if main_first is not None:
+                first_ts = main_first if first_ts is None else min(first_ts, main_first)
+            if main_last is not None:
+                last_ts = main_last if last_ts is None else max(last_ts, main_last)
     finally:
         out.close()
 

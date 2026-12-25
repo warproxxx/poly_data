@@ -112,3 +112,31 @@ def test_output_columns():
         "maker_direction", "taker_direction", "price", "usd_amount",
         "token_amount", "transactionHash",
     ]
+
+
+def test_dual_id_v3_position_ids_join_without_duplication():
+    """Migrated V1->V3 markets carry different clobTokenIds (token1/token2) and
+    Protocol V2 positionIds (pos_token1/pos_token2); both must resolve to the
+    same market_id and side, and identical IDs must never duplicate rows."""
+    markets = pl.DataFrame(
+        {
+            "id": ["mktDual", "mktPureV3"],
+            "token1": ["1001", "3001"],
+            "token2": ["1002", "3002"],
+            "pos_token1": ["2001", "3001"],
+            "pos_token2": ["2002", "3002"],
+        }
+    )
+    df = pl.concat(
+        [
+            _orders(makerAssetId="0", makerAmountFilled=4_000_000, takerAssetId="1001", takerAmountFilled=10_000_000),
+            _orders(makerAssetId="0", makerAmountFilled=6_000_000, takerAssetId="2002", takerAmountFilled=10_000_000),
+            _orders(makerAssetId="3001", makerAmountFilled=5_000_000, takerAssetId="0", takerAmountFilled=2_500_000),
+        ]
+    )
+    out = _processed_df(df, markets)
+    assert len(out) == 3
+    rows = out.to_dicts()
+    assert rows[0]["market_id"] == "mktDual" and rows[0]["nonusdc_side"] == "token1"
+    assert rows[1]["market_id"] == "mktDual" and rows[1]["nonusdc_side"] == "token2"
+    assert rows[2]["market_id"] == "mktPureV3" and rows[2]["nonusdc_side"] == "token1"

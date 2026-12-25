@@ -37,6 +37,27 @@ def _processed_df(df: pl.DataFrame, markets_df: pl.DataFrame) -> pl.DataFrame:
         variable_name="side",
         value_name="asset_id",
     )
+    if "pos_token1" in markets_df.columns and "pos_token2" in markets_df.columns:
+        pos_long = (
+            markets_df.select(["market_id", "pos_token1", "pos_token2"])
+            .unpivot(
+                index="market_id",
+                on=["pos_token1", "pos_token2"],
+                variable_name="side",
+                value_name="asset_id",
+            )
+            .with_columns(
+                pl.when(pl.col("side") == "pos_token1")
+                .then(pl.lit("token1"))
+                .otherwise(pl.lit("token2"))
+                .alias("side")
+            )
+        )
+        markets_long = pl.concat([markets_long, pos_long])
+    markets_long = (
+        markets_long.filter(pl.col("asset_id").is_not_null() & (pl.col("asset_id") != ""))
+        .unique(subset=["asset_id"], keep="first")
+    )
 
     df = df.with_columns(
         pl.when(pl.col("makerAssetId") != "0")
@@ -197,7 +218,7 @@ def _discover_missing_tokens(markets_df: pl.DataFrame) -> None:
     trade_asset_ids = set(maker["makerAssetId"].to_list()) | set(taker["takerAssetId"].to_list())
 
     existing = set()
-    for col in ("token1", "token2"):
+    for col in ("token1", "token2", "pos_token1", "pos_token2"):
         if col in markets_df.columns:
             existing.update(markets_df[col].drop_nulls().to_list())
 

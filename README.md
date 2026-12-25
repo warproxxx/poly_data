@@ -1,11 +1,11 @@
-# Polymarket Data (v2)
+# Polymarket Data (v2 & v3)
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://opensource.org/licenses/GPL-3.0)
 [![GitHub stars](https://img.shields.io/github/stars/warproxxx/poly_data)](https://github.com/warproxxx/poly_data/stargazers)
 [![GitHub last commit](https://img.shields.io/github/last-commit/warproxxx/poly_data)](https://github.com/warproxxx/poly_data/commits/main)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 
-A pipeline for fetching, processing, and analyzing Polymarket v2 trading data. Streams order events directly from the Polymarket **CTF Exchange V2** contract on Polygon via [Envio HyperSync](https://docs.envio.dev/docs/HyperSync/overview), joins them with market metadata from the Polymarket CLOB API, and writes structured trades to CSV.
+A pipeline for fetching, processing, and analyzing Polymarket on-chain trading data across **all three active Polygon exchange contracts** (CTF Exchange V2, Neg Risk Exchange V2, and Exchange V3 / Protocol V2). Streams `OrderFilled` events directly from Polygon via [Envio HyperSync](https://docs.envio.dev/docs/HyperSync/overview), joins them with market metadata from the Polymarket CLOB and Gamma APIs (supporting both legacy `clobTokenIds` and Protocol V2 `positionIds`), and writes structured trades to CSV.
 
 <p align="center">
   <img src="xmayeth.gif" alt="xmayeth animation">
@@ -58,7 +58,7 @@ export PROCESS_CHUNK_SIZE=500000           # only if RAM is tight
 `update.py` runs three stages:
 
 1. **Markets** — fetches all markets from the Polymarket **CLOB** API (`/markets`, 1000/page, concurrent) into `data/markets.csv`. Runs to completion first so the full list exists before any trade is processed.
-2. **Chain** — streams `OrderFilled` events from the CTF Exchange V2 contract (`0xE111180000d2663C0091e4f400237545B87B996B`) on Polygon via Envio HyperSync. Resumable from the last scanned block.
+2. **Chain** — streams `OrderFilled` events from all three Polygon Polymarket exchange contracts (`CTF Exchange V2` `0xE111180000d2663C0091e4f400237545B87B996B`, `Neg Risk Exchange V2` `0xe2222d279d744050d28e00520010520000310F59`, and `Exchange V3` `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`) via Envio HyperSync. All three emit the exact same `OrderFilled` signature and ABI. Resumable from the last scanned block; upgrading from an older single-contract cursor automatically catches up Neg Risk V2 and Exchange V3 without duplicating CTF V2 rows.
 3. **Process** — joins order events with market metadata to produce labeled trades with price, USD amount, and BUY/SELL direction.
 
 The stages run **sequentially** (markets → chain → process): the complete market list is built first, so every scraped trade can be labeled against it.
@@ -162,7 +162,7 @@ Raw `OrderFilled` events decoded from the chain. Schema:
 | `takerAmountFilled` | Raw integer (6 decimals) |
 | `transactionHash` | Polygon transaction hash |
 
-The v2 `OrderFilled` event natively carries a single `tokenId` + `side` (BUY=0, SELL=1) referring to the maker's order. The reader maps that back to the v1-compatible maker/taker/asset schema above so downstream code stays simple. The CTF Exchange contract address `0xe111180000d2663c0091e4f400237545b87b996b` may appear as `taker` for some events — this is the contract acting as an intermediary for CTF mint/burn flows during cross-side matches; treat it as a sub-event rather than a counterparty.
+The v2/v3 `OrderFilled` event natively carries a single `tokenId` + `side` (BUY=0, SELL=1) referring to the maker's order across all three contracts (`CTF Exchange V2`, `Neg Risk Exchange V2`, and `Exchange V3`). The reader maps that back to the v1-compatible maker/taker/asset schema above so downstream code stays simple. Any of the three exchange contract addresses (`0xe111180000d2663c0091e4f400237545b87b996b`, `0xe2222d279d744050d28e00520010520000310f59`, or `0xe3333700ca9d93003f00f0f71f8515005f6c00aa`) may appear as `taker` for some events — this is the exchange acting as an intermediary for mint/burn flows during cross-side matches; treat it as a sub-event rather than a counterparty.
 
 ### `processed/trades.csv`
 Labeled trades for analysis:
@@ -187,13 +187,13 @@ Pages through the CLOB `/markets` endpoint (1000 markets/page, offset cursor) wi
 
 ### 2. `update_chain` — HyperSync `OrderFilled` stream
 
-Opens a HyperSync stream filtered to the CTF Exchange V2 contract and the `OrderFilled` topic. HyperSync returns logs in bulk along with their block timestamps in the same response, so there's no separate `eth_getBlock` pass. Each batch is ABI-decoded, appended to `data/orderFilled.csv`, and the `next_block` cursor is persisted to `data/cursor_state.json`. A 20-block reorg buffer is applied to the chain tip.
+Opens a HyperSync stream filtered to all three Polymarket Polygon exchange contracts (`CTF Exchange V2`, `Neg Risk Exchange V2`, and `Exchange V3`) and the shared `OrderFilled` topic. HyperSync returns logs in bulk along with their block timestamps in the same response, so there's no separate `eth_getBlock` pass. Each batch is ABI-decoded, appended to `data/orderFilled.csv`, and the `next_block` + covered-exchange cursor is persisted atomically to `data/cursor_state.json`. A 20-block reorg buffer is applied to the chain tip.
 
 ### 3. `process_live`
 
-Reads `data/orderFilled.csv`, finds the resume point in `processed/trades.csv`, joins new orders against `get_markets()` (which parses `clobTokenIds` into `token1`/`token2`), computes price/USD/direction, and appends to `processed/trades.csv`.
+Reads `data/orderFilled.csv`, finds the resume point in `processed/trades.csv`, joins new orders against `get_lean_markets()` (which parses both `clobTokenIds` and V3 `positionIds`), computes price/USD/direction, and appends to `processed/trades.csv`.
 
-If any trade references a token ID not in `markets.csv`, it's backfilled into `missing_markets.csv` via batched, parallel Gamma API requests before the join (the CLOB list isn't queryable by token ID, so Gamma's `clob_token_ids` lookup is used here), with `id` = `conditionId` to stay consistent with `markets.csv`. For memory-bounded processing on large datasets, set `PROCESS_CHUNK_SIZE` — see [Configuration](#configuration).
+If any trade references a token or Protocol V2 position ID not in `markets.csv`, it's backfilled into `missing_markets.csv` via batched, parallel Gamma API requests querying both `position_ids` and `clob_token_ids` (closed and active), preserving both ID pairs per market so dual-ID migrated markets join cleanly across V2 and V3. For memory-bounded processing on large datasets, set `PROCESS_CHUNK_SIZE` — see [Configuration](#configuration).
 
 ## Tests
 

@@ -119,6 +119,16 @@ class TestBuildQuery:
         # to_block is exclusive in HyperSync, so the helper passes to_block + 1.
         q = _build_query(100, 200)
         assert isinstance(q, hypersync.Query)
+        assert len(q.logs) == 1
+        assert set(q.logs[0].address) == {
+            uc.CTF_EXCHANGE_V2,
+            uc.NEGRISK_EXCHANGE_V2,
+            uc.EXCHANGE_V3,
+        }
+
+    def test_custom_addresses(self):
+        q = _build_query(100, 200, addresses=[uc.EXCHANGE_V3])
+        assert q.logs[0].address == [uc.EXCHANGE_V3]
 
 
 class TestCursor:
@@ -126,16 +136,53 @@ class TestCursor:
         monkeypatch.setattr(uc, "CURSOR_FILE", str(tmp_path / "cursor.json"))
         uc._save_cursor(90_000_000, 7890)
         assert uc._load_cursor() == (90_000_000, 7890)
+        state = uc._load_cursor_state()
+        assert state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
+        assert uc._pending_backfill_plan(state) is None
 
     def test_legacy_without_csv_bytes(self, tmp_path, monkeypatch):
         p = tmp_path / "cursor.json"
         p.write_text(json.dumps({"last_block": 90_000_000}))
         monkeypatch.setattr(uc, "CURSOR_FILE", str(p))
         assert uc._load_cursor() == (90_000_000, None)
+        state = uc._load_cursor_state()
+        # Legacy single-contract cursor schedules backfill for Neg Risk V2 + Exchange V3
+        assert state["exchanges"] == [uc.CTF_EXCHANGE_V2]
+        plan = uc._pending_backfill_plan(state)
+        assert plan == {
+            "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+            "from_block": uc.V2_GENESIS_BLOCK,
+            "to_block": 89_999_999,
+        }
+
+    def test_resumes_interrupted_backfill(self, tmp_path, monkeypatch):
+        p = tmp_path / "cursor.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "last_block": 90_000_000,
+                    "csv_bytes": 1234,
+                    "exchanges": [uc.CTF_EXCHANGE_V2],
+                    "backfill": {
+                        "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+                        "next_block": 87_000_000,
+                        "to_block": 89_999_999,
+                    },
+                }
+            )
+        )
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(p))
+        plan = uc._pending_backfill_plan(uc._load_cursor_state())
+        assert plan == {
+            "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+            "from_block": 87_000_000,
+            "to_block": 89_999_999,
+        }
 
     def test_missing_returns_genesis(self, tmp_path, monkeypatch):
         monkeypatch.setattr(uc, "CURSOR_FILE", str(tmp_path / "nope.json"))
         assert uc._load_cursor() == (uc.V2_GENESIS_BLOCK, None)
+        assert uc._pending_backfill_plan(uc._load_cursor_state()) is None
 
     def test_below_genesis_ignored(self, tmp_path, monkeypatch):
         p = tmp_path / "cursor.json"
@@ -149,3 +196,86 @@ class TestCursor:
         uc._save_cursor(88_000_000, 100)
         assert cf.exists()
         assert not (tmp_path / "cursor.json.tmp").exists()
+
+
+class TestRunUpgradeCatchup:
+    def test_legacy_cursor_catches_up_negrisk_and_v3_then_streams_all(self, tmp_path, monkeypatch):
+        import asyncio
+
+        out_dir = tmp_path / "data"
+        out_dir.mkdir()
+        out_csv = out_dir / "orderFilled.csv"
+        cur_json = out_dir / "cursor_state.json"
+
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n")
+        cur_json.write_text(json.dumps({"last_block": uc.V2_GENESIS_BLOCK + 50, "csv_bytes": out_csv.stat().st_size}))
+
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(out_dir))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        recorded_queries = []
+
+        class FakeReceiver:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            async def recv(self):
+                return self._responses.pop(0) if self._responses else None
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 120  # safe_height = +100
+
+            async def stream(self, query, cfg):
+                recorded_queries.append((query.from_block, query.to_block, list(query.logs[0].address)))
+                if len(recorded_queries) == 1:
+                    # Catchup batch for Neg Risk V2 + V3
+                    bn = uc.V2_GENESIS_BLOCK + 10
+                    log = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=bn)
+                    res = types.SimpleNamespace(
+                        next_block=uc.V2_GENESIS_BLOCK + 50,
+                        data=types.SimpleNamespace(
+                            blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_000_000)],
+                            logs=[log],
+                        ),
+                    )
+                    return FakeReceiver([res])
+                # Main pass for all 3 exchanges
+                bn = uc.V2_GENESIS_BLOCK + 80
+                log = _make_log(side=1, token_id=888, maker_amt=5_000_000, taker_amt=3_000_000, block_number=bn)
+                res = types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 101,
+                    data=types.SimpleNamespace(
+                        blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_001_000)],
+                        logs=[log],
+                    ),
+                )
+                return FakeReceiver([res])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", FakeClient)
+        asyncio.run(uc._run())
+
+        assert len(recorded_queries) == 2
+        # Pass 1: only newly added contracts up to start_block - 1 (exclusive = start_block)
+        assert recorded_queries[0] == (
+            uc.V2_GENESIS_BLOCK,
+            uc.V2_GENESIS_BLOCK + 50,
+            [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+        )
+        # Pass 2: all 3 contracts from start_block to safe_height (exclusive = safe_height + 1)
+        assert recorded_queries[1] == (
+            uc.V2_GENESIS_BLOCK + 50,
+            uc.V2_GENESIS_BLOCK + 101,
+            list(uc.EXCHANGE_CONTRACTS),
+        )
+        lines = out_csv.read_text().strip().splitlines()
+        assert len(lines) == 3  # header + 1 catchup + 1 main
+        final_state = json.loads(cur_json.read_text())
+        assert final_state["last_block"] == uc.V2_GENESIS_BLOCK + 101
+        assert final_state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
+        assert "backfill" not in final_state
