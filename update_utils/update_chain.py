@@ -110,6 +110,12 @@ def _is_strict_int(val) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+# Bounded sliding overlap window (in blocks) for cross-batch log deduplication.
+# Keeps `_stream_range` memory O(1) across multi-million-row runs while still
+# deduplicating adjacent overlapping batches and rejecting conflicting payloads.
+_OVERLAP_DEDUP_BLOCKS = 64
+
+
 def _load_cursor_state() -> dict:
     """Load full cursor state (last_block, csv_bytes, covered exchanges, pending backfill).
 
@@ -117,75 +123,86 @@ def _load_cursor_state() -> dict:
     CTF_EXCHANGE_V2 was queried, so we treat their covered set as `[CTF_EXCHANGE_V2]`
     and automatically catch up Neg Risk V2 + Exchange V3 up to `last_block - 1`.
     """
-    if os.path.exists(CURSOR_FILE):
-        try:
-            with open(CURSOR_FILE) as f:
-                state = json.load(f)
-        except Exception as exc:
-            raise RuntimeError(f"Unreadable cursor file {CURSOR_FILE}: {exc}") from exc
-        if not isinstance(state, dict) or "last_block" not in state:
-            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: missing last_block")
-        last = state.get("last_block")
-        if not _is_strict_int(last) or last < 0:
-            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid last_block={last!r}")
-        cb = state.get("csv_bytes")
-        if cb is not None and (not _is_strict_int(cb) or cb < 0):
-            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid csv_bytes={cb!r}")
-        raw_ex = state.get("exchanges")
-        if raw_ex is not None:
-            if not isinstance(raw_ex, list) or not raw_ex or not all(isinstance(x, str) and x.strip() for x in raw_ex):
-                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid exchanges={raw_ex!r}")
-            covered = _normalize_exchanges(raw_ex)
-        else:
-            # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
-            covered = [CTF_EXCHANGE_V2]
-        bf = state.get("backfill")
-        if bf is not None:
-            if not isinstance(bf, dict):
-                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill")
-            bf_next = bf.get("next_block")
-            bf_to = bf.get("to_block")
-            bf_addrs = bf.get("addresses")
-            if (
-                not _is_strict_int(bf_next)
-                or bf_next < V2_GENESIS_BLOCK
-                or not _is_strict_int(bf_to)
-                or bf_to < V2_GENESIS_BLOCK
-                or not isinstance(bf_addrs, list)
-                or not bf_addrs
-                or not all(isinstance(a, str) and a.strip() for a in bf_addrs)
-            ):
-                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill fields")
-            if last >= V2_GENESIS_BLOCK:
-                # Reject impossible catch-up bounds that would skip missing history or overlap main pass!
-                if last <= V2_GENESIS_BLOCK or bf_to >= last or bf_next > last or bf_next > bf_to + 1:
-                    raise RuntimeError(
-                        f"Malformed cursor file {CURSOR_FILE}: invalid backfill bounds "
-                        f"(next_block={bf_next}, to_block={bf_to}, last_block={last})"
-                    )
-        if last >= V2_GENESIS_BLOCK:
-            if cb is not None and cb == 0:
-                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: csv_bytes=0 is below CSV header size")
-            return {
-                "last_block": last,
-                "csv_bytes": cb,
-                "exchanges": covered,
-                "backfill": bf,
-                "below_genesis_cursor": False,
-            }
+    try:
+        with open(CURSOR_FILE) as f:
+            state = json.load(f)
+    except FileNotFoundError:
         return {
             "last_block": V2_GENESIS_BLOCK,
             "csv_bytes": None,
             "exchanges": list(EXCHANGE_CONTRACTS),
             "backfill": None,
-            "below_genesis_cursor": True,
+            "below_genesis_cursor": False,
+        }
+    except Exception as exc:
+        raise RuntimeError(f"Unreadable cursor file {CURSOR_FILE}: {exc}") from exc
+
+    if not isinstance(state, dict) or "last_block" not in state:
+        raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: missing last_block")
+    last = state.get("last_block")
+    if not _is_strict_int(last) or last < 0:
+        raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid last_block={last!r}")
+    cb = state.get("csv_bytes")
+    if cb is not None and (not _is_strict_int(cb) or cb < 0):
+        raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid csv_bytes={cb!r}")
+    raw_ex = state.get("exchanges")
+    if raw_ex is not None:
+        if not isinstance(raw_ex, list) or not raw_ex or not all(isinstance(x, str) and x.strip() for x in raw_ex):
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid exchanges={raw_ex!r}")
+        covered = _normalize_exchanges(raw_ex)
+    else:
+        # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
+        covered = [CTF_EXCHANGE_V2]
+    bf = state.get("backfill")
+    norm_bf = None
+    if bf is not None:
+        if not isinstance(bf, dict):
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill")
+        bf_next = bf.get("next_block")
+        bf_to = bf.get("to_block")
+        bf_addrs_raw = bf.get("addresses")
+        if (
+            not _is_strict_int(bf_next)
+            or bf_next < V2_GENESIS_BLOCK
+            or not _is_strict_int(bf_to)
+            or bf_to < V2_GENESIS_BLOCK
+            or not isinstance(bf_addrs_raw, list)
+            or not bf_addrs_raw
+            or not all(isinstance(a, str) and a.strip() for a in bf_addrs_raw)
+        ):
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill fields")
+        bf_addrs = _normalize_exchanges(bf_addrs_raw)
+        unknown_bf = [a for a in bf_addrs if a not in EXCHANGE_ADDRESSES]
+        if unknown_bf:
+            raise RuntimeError(
+                f"Malformed cursor file {CURSOR_FILE}: unknown backfill exchange address(es) {unknown_bf!r}"
+            )
+        if last >= V2_GENESIS_BLOCK:
+            # Reject impossible catch-up bounds that would skip missing history or overlap main pass!
+            if last <= V2_GENESIS_BLOCK or bf_to >= last or bf_next > last or bf_next > bf_to + 1:
+                raise RuntimeError(
+                    f"Malformed cursor file {CURSOR_FILE}: invalid backfill bounds "
+                    f"(next_block={bf_next}, to_block={bf_to}, last_block={last})"
+                )
+        norm_bf = {"addresses": bf_addrs, "next_block": bf_next, "to_block": bf_to}
+    if last >= V2_GENESIS_BLOCK:
+        if cb is not None and cb == 0:
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: csv_bytes=0 is below CSV header size")
+        return {
+            "last_block": last,
+            "csv_bytes": cb,
+            "exchanges": covered,
+            "backfill": norm_bf,
+            "below_genesis_cursor": False,
+            "has_cursor": True,
         }
     return {
         "last_block": V2_GENESIS_BLOCK,
         "csv_bytes": None,
         "exchanges": list(EXCHANGE_CONTRACTS),
         "backfill": None,
-        "below_genesis_cursor": False,
+        "below_genesis_cursor": True,
+        "has_cursor": True,
     }
 
 
@@ -304,6 +321,38 @@ def _validate_csv_boundary(
                         f"Ambiguous offset-less recovery boundary in {path}: final row blockNumber={last_bn} >= "
                         f"pending backfill from_block={bf_from_chk}; refusing to adopt potentially uncommitted catch-up fills"
                     )
+            if legacy_no_offset:
+                # Full streaming scan of interior rows on offset-less recovery: a higher interior block
+                # before a lower final row must never bypass start_block / pending backfill boundary checks!
+                bf_from_chk = (
+                    int(backfill_plan["from_block"])
+                    if isinstance(backfill_plan, dict) and backfill_plan.get("from_block") is not None
+                    else None
+                )
+                with open(path, "r", encoding="utf-8", newline="") as scan_fh:
+                    scan_rdr = csv.reader(scan_fh)
+                    next(scan_rdr, None)  # skip already-validated header
+                    for row_num, srow in enumerate(scan_rdr, start=1):
+                        if len(srow) != len(hdr_cols):
+                            raise RuntimeError(
+                                f"Malformed CSV row {row_num} in {path}: expected {len(hdr_cols)} columns, got {len(srow)}"
+                            )
+                        try:
+                            sbn = int(srow[blk_idx])
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"Malformed CSV row {row_num} in {path}: non-integer blockNumber"
+                            ) from exc
+                        if sbn >= start_block:
+                            raise RuntimeError(
+                                f"Malformed cursor / uncommitted row in {path}: row {row_num} has blockNumber={sbn} >= "
+                                f"cursor last_block={start_block}; refusing to adopt offset-less CSV and duplicate fills"
+                            )
+                        if bf_from_chk is not None and sbn >= bf_from_chk:
+                            raise RuntimeError(
+                                f"Ambiguous offset-less recovery boundary in {path}: row {row_num} has blockNumber={sbn} >= "
+                                f"pending backfill from_block={bf_from_chk}; refusing to adopt potentially uncommitted catch-up fills"
+                            )
     if file_size > end_off and has_blk_col and start_block is not None:
         # Inspect EVERY line in the tail `[end_off, file_size)` before truncating!
         # Any complete row with `blockNumber < start_block` falls inside committed data (or is
@@ -483,29 +532,44 @@ def _pending_backfill_plan(state: dict) -> Optional[dict]:
     start_block = state["last_block"]
     if start_block <= V2_GENESIS_BLOCK:
         return None
-    covered = set(state.get("exchanges") or [])
+    covered = set(_normalize_exchanges(state.get("exchanges")))
     missing = [a for a in EXCHANGE_CONTRACTS if a not in covered]
     if not missing:
+        if state.get("backfill") is not None:
+            raise RuntimeError(
+                f"Malformed cursor backfill in {CURSOR_FILE}: backfill present while all exchanges are already covered"
+            )
         return None
     expected_to = start_block - 1
     bf = state.get("backfill")
-    if isinstance(bf, dict) and set(bf.get("addresses") or []) == set(missing):
+    if bf is not None:
+        if not isinstance(bf, dict):
+            raise RuntimeError(f"Malformed cursor backfill in {CURSOR_FILE}: expected object")
+        bf_addrs = _normalize_exchanges(bf.get("addresses"))
+        if set(bf_addrs) != set(missing):
+            raise RuntimeError(
+                f"Malformed cursor backfill.addresses ({bf_addrs!r}) does not match missing exchanges "
+                f"({missing!r}); refusing to restart catch-up from genesis and duplicate fills"
+            )
         next_b = bf.get("next_block")
         to_b = bf.get("to_block")
-        if isinstance(next_b, int) and next_b >= V2_GENESIS_BLOCK:
-            if (
-                not isinstance(to_b, int)
-                or to_b < V2_GENESIS_BLOCK
-                or to_b > expected_to
-                or next_b > start_block
-                or next_b > to_b + 1
-            ):
-                raise RuntimeError(
-                    f"Malformed cursor backfill bounds (next_block={next_b}, to_block={to_b}, last_block={start_block})"
-                )
-            # Recover original boundary from last_block - 1 whenever an older lagging
-            # checkpoint (e.g. 6ecf24e) persisted a clamped to_block < last_block - 1.
-            return {"addresses": missing, "from_block": next_b, "to_block": expected_to}
+        if not _is_strict_int(next_b) or next_b < V2_GENESIS_BLOCK:
+            raise RuntimeError(
+                f"Malformed cursor backfill bounds (next_block={next_b}, to_block={to_b}, last_block={start_block})"
+            )
+        if (
+            not _is_strict_int(to_b)
+            or to_b < V2_GENESIS_BLOCK
+            or to_b > expected_to
+            or next_b > start_block
+            or next_b > to_b + 1
+        ):
+            raise RuntimeError(
+                f"Malformed cursor backfill bounds (next_block={next_b}, to_block={to_b}, last_block={start_block})"
+            )
+        # Recover original boundary from last_block - 1 whenever an older lagging
+        # checkpoint (e.g. 6ecf24e) persisted a clamped to_block < last_block - 1.
+        return {"addresses": missing, "from_block": next_b, "to_block": expected_to}
     return {
         "addresses": missing,
         "from_block": V2_GENESIS_BLOCK,
@@ -531,7 +595,8 @@ async def _stream_range(
     total = 0
     first_ts = last_ts = None
     last_next_block = from_block
-    seen_log_rows: dict[tuple[int, int], tuple] = {}
+    prune_floor = from_block
+    seen_log_rows: dict[tuple[int, int], list] = {}
     prefix = f"{label} " if label else ""
     while True:
         res = await receiver.recv()
@@ -540,12 +605,16 @@ async def _stream_range(
 
         blocks = res.data.blocks or []
         logs = res.data.logs or []
+        raw_next_block = int(res.next_block)
+        clamped_next_block = min(raw_next_block, to_block + 1)
 
         ts_by_block = {_as_int(b.number): _as_int(b.timestamp) for b in blocks}
 
         emitted_in_batch = 0
         if logs:
-            decoded_unique = []
+            batch_seen: dict[tuple[int, int], list] = {}
+            decoded_unique: list[list] = []
+            batch_max_bn: Optional[int] = None
             for log in logs:
                 full_row = _decode_log(log, ts_by_block)
                 bn_l, li_l = int(full_row[8]), int(full_row[9])
@@ -553,23 +622,46 @@ async def _stream_range(
                     raise RuntimeError(
                         f"Provider returned out-of-range fill ({bn_l}, {li_l}) outside requested [{from_block}, {to_block}]"
                     )
+                if bn_l < prune_floor:
+                    raise RuntimeError(
+                        f"Provider replayed fill ({bn_l}, {li_l}) below retained overlap floor "
+                        f"{prune_floor} (last_next_block={last_next_block}); refusing to duplicate fills"
+                    )
+                if batch_max_bn is None or bn_l > batch_max_bn:
+                    batch_max_bn = bn_l
                 dk = (bn_l, li_l)
-                prev_row = seen_log_rows.get(dk)
+                prev_row = batch_seen.get(dk)
+                if prev_row is None:
+                    prev_row = seen_log_rows.get(dk)
                 if prev_row is not None:
                     if prev_row != full_row:
                         raise RuntimeError(f"Conflicting duplicate provider fill for ({bn_l}, {li_l})")
                     continue
-                seen_log_rows[dk] = full_row
-                decoded_unique.append(full_row if write_extra_cols else full_row[:8])
+                batch_seen[dk] = full_row
+                decoded_unique.append(full_row)
+            if batch_max_bn is not None and raw_next_block <= batch_max_bn:
+                raise RuntimeError(
+                    f"Provider returned non-advancing next_block={raw_next_block} <= max fill "
+                    f"blockNumber={batch_max_bn}; refusing to commit inconsistent batch"
+                )
             if decoded_unique:
-                writer.writerows(decoded_unique)
+                # Write in deterministic ascending (blockNumber, logIndex) order so the final row
+                # always reflects the highest committed block in the batch.
+                decoded_unique.sort(key=lambda r: (int(r[8]), int(r[9])))
+                rows_to_write = decoded_unique if write_extra_cols else [r[:8] for r in decoded_unique]
+                writer.writerows(rows_to_write)
                 out.flush()
                 os.fsync(out.fileno())
                 emitted_in_batch = len(decoded_unique)
                 total += emitted_in_batch
+                seen_log_rows.update(batch_seen)
 
         # Never advance past requested to_block + 1 and never move backward on overlapping batches
-        last_next_block = max(last_next_block, min(int(res.next_block), to_block + 1))
+        last_next_block = max(last_next_block, clamped_next_block)
+        # Prune dedup map to a bounded sliding block window BEFORE committing so memory stays O(1).
+        prune_floor = max(from_block, last_next_block - _OVERLAP_DEDUP_BLOCKS)
+        if seen_log_rows:
+            seen_log_rows = {k: v for k, v in seen_log_rows.items() if k[0] >= prune_floor}
         committed_bytes = os.fstat(out.fileno()).st_size
         on_commit(last_next_block, committed_bytes)
 
@@ -606,9 +698,15 @@ async def _run() -> None:
     committed_bytes = state["csv_bytes"]
     covered = list(state["exchanges"])
     backfill_plan = _pending_backfill_plan(state)
-    has_cursor = os.path.isfile(CURSOR_FILE)
-    has_csv = os.path.isfile(OUTPUT_FILE)
-    cur_sz = os.path.getsize(OUTPUT_FILE) if has_csv else 0
+    has_cursor = bool(state.get("has_cursor"))
+    try:
+        cur_sz = os.path.getsize(OUTPUT_FILE)
+        has_csv = True
+    except FileNotFoundError:
+        cur_sz = 0
+        has_csv = False
+    except OSError as exc:
+        raise RuntimeError(f"Unreadable output CSV {OUTPUT_FILE}: {exc}") from exc
     if state.get("below_genesis_cursor") and has_csv and cur_sz > 0:
         raise RuntimeError(
             f"Malformed cursor file {CURSOR_FILE}: last_block is below V2_GENESIS_BLOCK while "

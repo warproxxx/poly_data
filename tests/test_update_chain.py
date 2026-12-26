@@ -889,4 +889,200 @@ class TestRunUpgradeCatchup:
             (uc.V2_GENESIS_BLOCK + 15, 5),
         ]
 
+    def test_codex_r10_casing_mismatch_low_watermark_interior_higher_block_and_bounded_dedup(self, tmp_path, monkeypatch):
+        """Codex R10 findings in update_chain:
+        1) Uppercase backfill.addresses matches case-insensitively and resumes from next_block (zero replay).
+        2) Subset/unknown backfill.addresses fails closed instead of silently replaying from genesis.
+        3) Offset-less CSV with higher interior block before a lower final row fails closed.
+        4) Provider batch with next_block <= max(log.block_number) fails closed before writing; valid
+           out-of-order batch with next_block > max_bn is written in ascending (blockNumber, logIndex) order.
+        5) _stream_range prunes seen_log_rows to O(1) bounded sliding window across many batches."""
+        import asyncio
+        import csv as _csv
+        import io as _io
+        import sys as _sys
+
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        g = uc.V2_GENESIS_BLOCK
+        hdr10 = ",".join(uc.COLUMNS) + "\n"
+        r4 = f"2026-01-01 00:00:00,0xm,0,1000000,0xt,1001,2000000,0xh1,{g + 4},1\n"
+        r5 = f"2026-01-01 00:00:01,0xm,0,2000000,0xt,1001,4000000,0xh2,{g + 5},3\n"
+        r8 = f"2026-01-01 00:00:02,0xm,0,3000000,0xt,1001,6000000,0xh3,{g + 8},3\n"
+        r55 = f"2026-01-01 00:00:03,0xm,0,4000000,0xt,1001,8000000,0xh4,{g + 55},7\n"
+
+        # 1) Uppercase backfill.addresses must normalize and resume from g+6 (NOT g!)
+        out_csv.write_text(hdr10 + r4 + r5)
+        cur_json.write_text(json.dumps({
+            "last_block": g + 50,
+            "csv_bytes": out_csv.stat().st_size,
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+            "backfill": {
+                "addresses": [a.upper() for a in uc.EXCHANGE_CONTRACTS[1:]],
+                "next_block": g + 6,
+                "to_block": g + 49,
+            },
+        }))
+        recorded = []
+
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class UpperClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return g + 73
+            async def stream(self, query, cfg):
+                recorded.append((query.from_block, query.to_block))
+                return FakeReceiver([types.SimpleNamespace(
+                    next_block=query.to_block,
+                    data=types.SimpleNamespace(blocks=[], logs=[]),
+                )])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", UpperClient)
+        asyncio.run(uc._run())
+        assert recorded[0] == (g + 6, g + 50)
+        assert recorded[1] == (g + 50, g + 54)
+
+        # 2) Subset / unknown backfill.addresses -> fail closed BEFORE contacting HyperSync!
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+        out_csv.write_text(hdr10 + r4 + r5)
+        for bad_addrs in ([uc.EXCHANGE_CONTRACTS[1]], ["bad"]):
+            cur_json.write_text(json.dumps({
+                "last_block": g + 50,
+                "csv_bytes": out_csv.stat().st_size,
+                "exchanges": [uc.CTF_EXCHANGE_V2],
+                "backfill": {"addresses": bad_addrs, "next_block": g + 6, "to_block": g + 49},
+            }))
+            with pytest.raises(RuntimeError, match="Malformed cursor"):
+                asyncio.run(uc._run())
+
+        # 3) Interior higher block before lower final row in offset-less CSV -> fail closed!
+        out_csv.write_text(hdr10 + r4 + r8 + r5)
+        cur_json.write_text(json.dumps({
+            "last_block": g + 50,
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+            "backfill": {"addresses": list(uc.EXCHANGE_CONTRACTS[1:]), "next_block": g + 6, "to_block": g + 49},
+        }))
+        with pytest.raises(RuntimeError, match="Ambiguous offset-less recovery boundary"):
+            asyncio.run(uc._run())
+
+        out_csv.write_text(hdr10 + r4 + r55 + r8)
+        cur_json.write_text(json.dumps({
+            "last_block": g + 50,
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="uncommitted row"):
+            asyncio.run(uc._run())
+
+        # 4) Low-watermark provider batch (next_block <= max_log_bn) fails closed BEFORE writing;
+        #    out-of-order batch with valid next_block > max_log_bn writes sorted ascending!
+        for bad_next in (g + 50, g + 51, g + 52):
+            out_csv.write_text(hdr10 + r4)
+            before = out_csv.read_bytes()
+            cur_json.write_text(json.dumps({
+                "last_block": g + 50,
+                "csv_bytes": len(before),
+                "exchanges": list(uc.EXCHANGE_CONTRACTS),
+            }))
+
+            class LowWatermarkClient:
+                def __init__(self, cfg):
+                    pass
+                async def get_height(self):
+                    return g + 80
+                async def stream(self, query, cfg):
+                    l1 = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=g + 52, log_index=7)
+                    l2 = _make_log(side=0, token_id=777, maker_amt=2_000_000, taker_amt=4_000_000, block_number=g + 50, log_index=3)
+                    return FakeReceiver([types.SimpleNamespace(
+                        next_block=bad_next,
+                        data=types.SimpleNamespace(
+                            blocks=[
+                                types.SimpleNamespace(number=g + 52, timestamp=1_780_000_002),
+                                types.SimpleNamespace(number=g + 50, timestamp=1_780_000_000),
+                            ],
+                            logs=[l1, l2],
+                        ),
+                    )])
+
+            monkeypatch.setattr(uc.hypersync, "HypersyncClient", LowWatermarkClient)
+            with pytest.raises(RuntimeError, match="non-advancing next_block"):
+                asyncio.run(uc._run())
+            assert out_csv.read_bytes() == before
+
+        # Valid next_block = g + 53 with out-of-order logs [g+52, g+50] -> sorted [(g+50, 3), (g+52, 7)]!
+        class OutOfOrderValidClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return g + 73
+            async def stream(self, query, cfg):
+                l1 = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=g + 52, log_index=7)
+                l2 = _make_log(side=0, token_id=777, maker_amt=2_000_000, taker_amt=4_000_000, block_number=g + 50, log_index=3)
+                return FakeReceiver([types.SimpleNamespace(
+                    next_block=g + 53,
+                    data=types.SimpleNamespace(
+                        blocks=[
+                            types.SimpleNamespace(number=g + 52, timestamp=1_780_000_002),
+                            types.SimpleNamespace(number=g + 50, timestamp=1_780_000_000),
+                        ],
+                        logs=[l1, l2],
+                    ),
+                )])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", OutOfOrderValidClient)
+        asyncio.run(uc._run())
+        rows_after = [ln.split(",") for ln in out_csv.read_text().strip().splitlines()[1:]]
+        assert [(int(r[8]), int(r[9])) for r in rows_after] == [(g + 4, 1), (g + 50, 3), (g + 52, 7)]
+
+        # 5) Bounded seen_log_rows memory across 20 batches of 200 rows each
+        seen_sizes = []
+
+        class ManyBatchClient:
+            async def stream(self, query, cfg):
+                idx = {"i": 0}
+                async def recv():
+                    if idx["i"] >= 20:
+                        return None
+                    n = idx["i"]
+                    idx["i"] += 1
+                    blks = [types.SimpleNamespace(number=g + 200 * n + j, timestamp=1_780_000_000 + j) for j in range(200)]
+                    lgs = [_make_log(side=0, token_id=777, maker_amt=1, taker_amt=2, block_number=g + 200 * n + j, log_index=1) for j in range(200)]
+                    return types.SimpleNamespace(
+                        next_block=g + 200 * (n + 1),
+                        data=types.SimpleNamespace(blocks=blks, logs=lgs),
+                    )
+                return types.SimpleNamespace(recv=recv)
+
+        class NullWriter:
+            def writerows(self, rows):
+                pass
+
+        def on_commit(nb, sz):
+            seen_sizes.append(len(_sys._getframe(1).f_locals["seen_log_rows"]))
+
+        sink = tmp_path / "sink.csv"
+        with open(sink, "wb") as out_fh:
+            asyncio.run(uc._stream_range(
+                ManyBatchClient(), NullWriter(), out_fh,
+                from_block=g, to_block=g + 3999, addresses=uc.EXCHANGE_CONTRACTS,
+                on_commit=on_commit,
+            ))
+        assert len(seen_sizes) == 20
+        assert max(seen_sizes) <= uc._OVERLAP_DEDUP_BLOCKS + 1
+
+
 

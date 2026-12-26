@@ -11,6 +11,7 @@ warnings.filterwarnings("ignore")
 
 import csv
 import json
+import math
 import os
 import sys
 
@@ -291,9 +292,10 @@ def _validate_cursor_against_orders(
     """Cross-check that 1-based row `expected_rows` in `orderFilled.csv` matches BOTH the cursor
     marker (`blockNumber`, `logIndex`, `transactionHash`, `timestamp`, `maker`, `taker`) AND the
     final committed trade row in `trades.csv` at `trades_offset` BEFORE truncating or resuming."""
-    if not os.path.exists(orders_path):
+    try:
+        ord_hdr, ord_row = _read_orders_row_at(orders_path, expected_rows)
+    except FileNotFoundError:
         return
-    ord_hdr, ord_row = _read_orders_row_at(orders_path, expected_rows)
     try:
         ord_ts = pd.to_datetime(int(ord_row["timestamp"]), unit="s")
     except Exception as exc:
@@ -356,17 +358,37 @@ def _validate_cursor_against_orders(
             raise RuntimeError(
                 f"Malformed trade amounts at byte {trades_offset} in {trades_path}"
             ) from exc
-        if abs(got_usd - exp_usd) > 1e-6 or abs(got_tok - exp_tok) > 1e-6:
+        if (
+            not math.isfinite(got_usd)
+            or not math.isfinite(got_tok)
+            or abs(got_usd - exp_usd) > 1e-6
+            or abs(got_tok - exp_tok) > 1e-6
+        ):
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: trades.csv row {expected_rows} amounts "
                 f"({got_usd}, {got_tok}) contradict orderFilled row {expected_rows} ({exp_usd}, {exp_tok}); "
                 "refusing to truncate or resume"
             )
+    if "price" in trades_hdr_cols:
+        raw_px = trades_last_row[trades_hdr_cols.index("price")]
+        if raw_px != "":
+            try:
+                got_px = float(raw_px)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Malformed trade price at byte {trades_offset} in {trades_path}"
+                ) from exc
+            if not math.isfinite(got_px):
+                raise RuntimeError(
+                    f"Malformed non-finite trade price ({raw_px!r}) at byte {trades_offset} in {trades_path}"
+                )
 
 
-def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
+def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> int:
     """Verify header, newline row boundary, last committed row identity, row count, and exact
-    1-to-1 alignment with `orderFilled.csv` at `offset` BEFORE truncation."""
+    1-to-1 alignment with `orderFilled.csv` at `offset` BEFORE truncation.
+
+    Returns the verified committed row count in `[len(header), offset)`."""
     file_size = os.path.getsize(path)
     with open(path, "rb") as fh:
         header = fh.readline()
@@ -404,7 +426,7 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
         )
     if offset == len(header):
         if expected_rows == 0 and not has_marker:
-            return
+            return 0
         raise RuntimeError(
             f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes ({offset}) points to CSV header "
             "with zero committed trades; refusing to erase trades"
@@ -444,26 +466,36 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
                 f"timestamp={row_ts}, expected {exp_ts_dt}; refusing to truncate"
             )
 
+    actual_rows = _count_csv_data_rows(path, len(header), offset)
     if _is_strict_int(expected_rows):
-        actual_rows = _count_csv_data_rows(path, len(header), offset)
         if actual_rows != expected_rows:
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} has "
                 f"{actual_rows} rows, expected {expected_rows}; refusing to truncate"
             )
-        if expected_rows > 0:
-            _validate_cursor_against_orders(
-                ORDERS_CSV, path, offset, saved, int(expected_rows), hdr_cols, row
-            )
+    elif actual_rows <= 0:
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} has zero rows"
+        )
+    if actual_rows > 0:
+        _validate_cursor_against_orders(
+            ORDERS_CSV, path, offset, saved, int(actual_rows), hdr_cols, row
+        )
+    return int(actual_rows)
 
 
 def _last_processed_marker():
-    if os.path.exists(PROCESS_CURSOR_FILE):
-        try:
-            with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
-                saved = json.load(f)
-        except Exception as exc:
-            raise RuntimeError(f"Unreadable process cursor {PROCESS_CURSOR_FILE}: {exc}") from exc
+    has_cursor = True
+    try:
+        with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except FileNotFoundError:
+        has_cursor = False
+        saved = None
+    except Exception as exc:
+        raise RuntimeError(f"Unreadable process cursor {PROCESS_CURSOR_FILE}: {exc}") from exc
+
+    if has_cursor:
         if not isinstance(saved, dict) or not saved:
             raise RuntimeError(f"Malformed process cursor {PROCESS_CURSOR_FILE}: empty or non-object")
 
@@ -481,6 +513,11 @@ def _last_processed_marker():
         if out_rows is not None and (not _is_strict_int(out_rows) or out_rows < 0):
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid output_rows={out_rows!r}"
+            )
+        if _is_strict_int(rows_proc) and _is_strict_int(out_rows) and rows_proc != out_rows:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_rows ({out_rows}) "
+                f"contradicts orders_rows_processed ({rows_proc}); refusing to truncate"
             )
         blk = saved.get("blockNumber")
         lidx = saved.get("logIndex")
@@ -508,7 +545,14 @@ def _last_processed_marker():
             )
 
         has_resume_marker = (blk is not None and lidx is not None) or bool(tx)
-        is_initial_empty = (out_bytes == 0 and rows_proc == 0 and not has_resume_marker)
+        has_last_trade_meta = (last_trade_tx is not None) or (saved.get("last_trade_timestamp") is not None)
+        is_initial_empty = (
+            out_bytes == 0
+            and rows_proc == 0
+            and (out_rows is None or out_rows == 0)
+            and not has_resume_marker
+            and not has_last_trade_meta
+        )
         if not is_initial_empty and not has_resume_marker:
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: missing resume marker"
@@ -541,9 +585,13 @@ def _last_processed_marker():
                         raise RuntimeError(
                             f"Malformed process cursor {PROCESS_CURSOR_FILE}: legacy marker missing {k_addr}"
                         )
-        elif rows_proc is not None and rows_proc > 0 and out_bytes == 0:
+        elif out_bytes == 0 and (
+            (rows_proc is not None and rows_proc > 0)
+            or (out_rows is not None and out_rows > 0)
+            or has_last_trade_meta
+        ):
             raise RuntimeError(
-                f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes=0 contradicts orders_rows_processed={rows_proc}"
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes=0 contradicts committed row metadata"
             )
         if saved.get("timestamp") is not None:
             try:
@@ -561,48 +609,136 @@ def _last_processed_marker():
                 ) from exc
 
         # Validate & reconcile output_bytes strictly AFTER validating the entire marker AND committed CSV prefix!
+        trades_missing = False
+        cur_size = 0
+        try:
+            cur_size = os.path.getsize(TRADES_CSV)
+        except FileNotFoundError:
+            trades_missing = True
+        except OSError as exc:
+            raise RuntimeError(f"Unreadable trades CSV {TRADES_CSV}: {exc}") from exc
+
+        verified_rows: int | None = None
         if out_bytes is not None:
-            if not os.path.exists(TRADES_CSV):
+            if trades_missing:
                 if out_bytes > 0:
                     raise RuntimeError(
                         f"{TRADES_CSV} is missing while cursor expects {out_bytes:,} committed bytes"
                     )
             else:
-                cur_size = os.path.getsize(TRADES_CSV)
                 if cur_size < out_bytes:
                     raise RuntimeError(
                         f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
                         f"({out_bytes:,} bytes); refusing to resume over truncated output"
                     )
                 if out_bytes > 0:
-                    _validate_trades_csv_prefix(TRADES_CSV, out_bytes, saved)
+                    verified_rows = _validate_trades_csv_prefix(TRADES_CSV, out_bytes, saved)
                 if cur_size > out_bytes:
                     os.truncate(TRADES_CSV, out_bytes)
-                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
+                    print(f"Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
             if is_initial_empty:
                 return None
 
-        if not os.path.exists(TRADES_CSV):
+        if trades_missing:
             raise RuntimeError(
                 f"{TRADES_CSV} is missing while process cursor {PROCESS_CURSOR_FILE} has committed marker"
             )
         if out_bytes is None:
-            _validate_trades_csv_prefix(TRADES_CSV, os.path.getsize(TRADES_CSV), saved)
+            verified_rows = _validate_trades_csv_prefix(TRADES_CSV, cur_size, saved)
+        # Upgrade legacy 3ee0958 checkpoints (with output_bytes + resume marker but lacking row counts)
+        # so resume uses the exact verified 1-based row offset instead of scanning same-tx fills!
+        if verified_rows is not None and verified_rows > 0:
+            if not _is_strict_int(saved.get("output_rows")):
+                saved["output_rows"] = verified_rows
+                saved["_migrated_counts"] = True
+            if not _is_strict_int(saved.get("orders_rows_processed")):
+                saved["orders_rows_processed"] = verified_rows
+                saved["_migrated_counts"] = True
         return saved
-    if not os.path.exists(TRADES_CSV):
+
+    # Legacy recovery with NO process_cursor.json: never silently fall back to row 0 on a torn or malformed trades.csv!
+    try:
+        file_size = os.path.getsize(TRADES_CSV)
+    except FileNotFoundError:
         return None
-    last_line = _read_last_line(TRADES_CSV).strip()
-    if not last_line:
+    except OSError as exc:
+        raise RuntimeError(f"Unreadable trades CSV {TRADES_CSV}: {exc}") from exc
+    if file_size == 0:
         return None
-    parts = last_line.split(",")
-    if len(parts) < 4 or parts[0] == "timestamp":  # empty or header-only file
-        return None
-    return {
-        "timestamp": pd.to_datetime(parts[0]),
-        "transactionHash": parts[-1],
-        "maker": parts[2],
-        "taker": parts[3],
+    with open(TRADES_CSV, "rb") as fh:
+        header = fh.readline()
+        if not header or not header.endswith(b"\n"):
+            raise RuntimeError(
+                f"Malformed CSV header in {TRADES_CSV} without {PROCESS_CURSOR_FILE}; refusing to reprocess from beginning"
+            )
+        hdr_cols = next(csv.reader([header.decode("utf-8", errors="replace")]), [])
+        for req_col in ("timestamp", "maker", "taker", "transactionHash"):
+            if req_col not in hdr_cols:
+                raise RuntimeError(
+                    f"Malformed CSV header in {TRADES_CSV} without {PROCESS_CURSOR_FILE}: missing {req_col}"
+                )
+        if file_size == len(header):
+            return None  # header-only file
+        fh.seek(file_size - 1)
+        if fh.read(1) != b"\n":
+            raise RuntimeError(
+                f"Malformed torn final row in {TRADES_CSV} without {PROCESS_CURSOR_FILE}: "
+                "file does not end with newline; refusing to reprocess from beginning"
+            )
+    # Inspect the exact final physical line before EOF (do not skip trailing blank lines!)
+    with open(TRADES_CSV, "rb") as fh:
+        pos = file_size - 1
+        buf = b""
+        while pos > 0:
+            step = min(4096, pos)
+            pos -= step
+            fh.seek(pos)
+            buf = fh.read(step) + buf
+            nl = buf.rfind(b"\n")
+            if nl != -1:
+                raw_last = buf[nl + 1:]
+                break
+        else:
+            raw_last = buf
+    last_line = raw_last.rstrip(b"\r").decode("utf-8", errors="replace")
+    if not last_line.strip():
+        raise RuntimeError(
+            f"Malformed trailing blank line in {TRADES_CSV} without {PROCESS_CURSOR_FILE}; "
+            "refusing to reprocess from beginning"
+        )
+    parts = next(csv.reader([last_line]), [])
+    if len(parts) != len(hdr_cols):
+        raise RuntimeError(
+            f"Malformed torn final row in {TRADES_CSV} without {PROCESS_CURSOR_FILE}: "
+            f"expected {len(hdr_cols)} columns, got {len(parts)}; refusing to reprocess from beginning"
+        )
+    raw_ts = parts[hdr_cols.index("timestamp")].strip()
+    raw_tx = parts[hdr_cols.index("transactionHash")].strip()
+    raw_maker = parts[hdr_cols.index("maker")].strip()
+    raw_taker = parts[hdr_cols.index("taker")].strip()
+    if not raw_ts or not raw_tx or not raw_maker or not raw_taker:
+        raise RuntimeError(
+            f"Malformed final row in {TRADES_CSV} without {PROCESS_CURSOR_FILE}: "
+            "missing required trade fields; refusing to reprocess from beginning"
+        )
+    try:
+        parsed_ts = pd.to_datetime(raw_ts)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Malformed timestamp ({raw_ts!r}) in final row of {TRADES_CSV} without {PROCESS_CURSOR_FILE}; "
+            "refusing to reprocess from beginning"
+        ) from exc
+    marker = {
+        "timestamp": parsed_ts,
+        "transactionHash": raw_tx,
+        "maker": raw_maker,
+        "taker": raw_taker,
     }
+    verified_rows = _validate_trades_csv_prefix(TRADES_CSV, file_size, marker)
+    marker["output_rows"] = verified_rows
+    marker["orders_rows_processed"] = verified_rows
+    marker["_migrated_counts"] = True
+    return marker
 
 
 def _discover_missing_tokens(markets_df: pl.DataFrame) -> None:
@@ -713,16 +849,18 @@ def process_live() -> None:
     last = _last_processed_marker()
     if last:
         print(f"📍 Resuming after {last['timestamp']}  ({last['transactionHash'][:16]}…)")
-        if os.path.isfile(TRADES_CSV) and not _is_strict_int(last.get("output_bytes")):
-            # Migrate pre-80268d6 cursor (or legacy trades.csv without cursor) to record
-            # committed output_bytes BEFORE appending any new rows so an interrupt on the
-            # first append after upgrade truncates cleanly without duplicating fills.
+        needs_migration = (not _is_strict_int(last.get("output_bytes"))) or bool(last.pop("_migrated_counts", False))
+        if os.path.isfile(TRADES_CSV) and needs_migration:
+            # Migrate pre-80268d6 / 3ee0958 cursor (or legacy trades.csv without cursor) to record
+            # committed output_bytes + verified row counts BEFORE appending any new rows so an
+            # interrupt on the first append after upgrade truncates cleanly and resumes at the exact row offset.
             migrated = dict(last)
             if migrated.get("timestamp") is not None:
                 migrated["timestamp"] = str(migrated["timestamp"])
             if migrated.get("last_trade_timestamp") is not None:
                 migrated["last_trade_timestamp"] = str(migrated["last_trade_timestamp"])
-            migrated["output_bytes"] = os.path.getsize(TRADES_CSV)
+            if not _is_strict_int(migrated.get("output_bytes")):
+                migrated["output_bytes"] = os.path.getsize(TRADES_CSV)
             if not _is_strict_int(migrated.get("output_rows")):
                 with open(TRADES_CSV, "rb") as _hf:
                     _hdr_len = len(_hf.readline())

@@ -550,3 +550,109 @@ def test_codex_r9_p1_1_and_p1_2_destructive_truncation_logindex_corruption_and_l
     assert out["usd_amount"].to_list() == pytest.approx([1.0, 2.0, 3.0, 4.0])
 
 
+def test_codex_r10_3ee0958_offset_without_counts_torn_no_cursor_zero_contradictory_nan_and_eio(tmp_path, monkeypatch):
+    """Codex R10 findings in process_live:
+    1) Real 3ee0958 checkpoint (output_bytes + marker, no output_rows/orders_rows_processed) across
+       all batch sizes (0, 1, 2, 3, 4, 5) must preserve exact [1, 2, 3, 4] without skipping/duplicating.
+    2) Torn final row in trades.csv with NO process_cursor.json must raise RuntimeError (never re-append history).
+    3) Contradictory zero cursor (output_bytes=0, orders_rows_processed=0, output_rows=3, last_trade_*) must raise.
+    4) NaN amount in final committed trades.csv row must fail closed instead of passing NaN comparisons.
+    5) Transient EIO reading orderFilled.csv during cursor validation must propagate (never swallowed by os.path.exists)."""
+    import errno
+    import json
+    import os
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    header = "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+    rows = [
+        f"1780000000,0xm,0,{i * 1_000_000},0xt,1001,{i * 2_000_000},0xsame,90000001,{i}\n"
+        for i in range(1, 5)
+    ]
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    # 1) Real 3ee0958 offset-no-count checkpoint across every CHUNK_SIZE
+    for batch_sz in (0, 1, 2, 3, 4, 5):
+        if trades_csv.exists():
+            trades_csv.unlink()
+        if cursor_json.exists():
+            cursor_json.unlink()
+        orders_csv.write_text(header + "".join(rows[:2]))
+        monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+        plive.process_live()
+        cur = json.loads(cursor_json.read_text())
+        legacy_3ee = {
+            "timestamp": cur["timestamp"],
+            "transactionHash": cur["transactionHash"],
+            "maker": cur["maker"],
+            "taker": cur["taker"],
+            "output_bytes": trades_csv.stat().st_size,
+        }
+        cursor_json.write_text(json.dumps(legacy_3ee))
+        orders_csv.write_text(header + "".join(rows))
+        monkeypatch.setattr(plive, "CHUNK_SIZE", batch_sz)
+        plive.process_live()
+        assert pl.read_csv(trades_csv)["usd_amount"].to_list() == pytest.approx([1.0, 2.0, 3.0, 4.0])
+        # Second idempotent run must also succeed with exact [1, 2, 3, 4]
+        plive.process_live()
+        assert pl.read_csv(trades_csv)["usd_amount"].to_list() == pytest.approx([1.0, 2.0, 3.0, 4.0])
+
+    # 2) Torn final row with NO cursor must fail closed (never fall back to row 0)
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    orders_csv.write_text(header + "".join(rows[:3]))
+    trades_csv.unlink()
+    cursor_json.unlink()
+    plive.process_live()
+    orig_trades = trades_csv.read_bytes()
+    orig_cur = json.loads(cursor_json.read_text())
+    cursor_json.unlink()
+    for tail in (b"\n", b"2026-12", b"2026,1", b"2026,1,0xm\n"):
+        trades_csv.write_bytes(orig_trades + tail)
+        with pytest.raises(RuntimeError, match="Malformed"):
+            plive.process_live()
+        assert trades_csv.read_bytes() == orig_trades + tail
+
+    # 3) Contradictory zero cursor (output_bytes=0, orders_rows_processed=0, output_rows=3, last_trade_*) -> REJECT!
+    trades_csv.write_bytes(orig_trades)
+    cursor_json.write_text(json.dumps({
+        "output_bytes": 0,
+        "orders_rows_processed": 0,
+        "output_rows": 3,
+        "last_trade_tx_hash": "0xsame",
+        "last_trade_timestamp": orig_cur["timestamp"],
+    }))
+    with pytest.raises(RuntimeError, match="Malformed process cursor"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == orig_trades
+
+    # 4) NaN in final committed trades.csv row -> REJECT!
+    bad_nan = orig_trades.replace(b",3.0,6.0,", b",NaN,6.0,")
+    assert bad_nan != orig_trades
+    trades_csv.write_bytes(bad_nan)
+    cursor_json.write_text(json.dumps(dict(orig_cur, output_bytes=len(bad_nan))))
+    orders_csv.write_text(header + "".join(rows))
+    with pytest.raises(RuntimeError, match="contradict orderFilled"):
+        plive.process_live()
+
+    # 5) Transient EIO reading orderFilled.csv in _validate_cursor_against_orders must raise OSError immediately
+    trades_csv.write_bytes(orig_trades)
+    cursor_json.write_text(json.dumps(orig_cur))
+    real_open = open
+
+    def eio_orders(fp, *a, **kw):
+        if str(fp) == str(orders_csv):
+            raise OSError(errno.EIO, "transient disk error", str(fp))
+        return real_open(fp, *a, **kw)
+
+    monkeypatch.setattr("builtins.open", eio_orders)
+    with pytest.raises(OSError, match="transient disk error"):
+        plive._validate_trades_csv_prefix(str(trades_csv), len(orig_trades), dict(orig_cur, timestamp=pl.Series([orig_cur["timestamp"]]).to_list()[0]))
+
+
+
