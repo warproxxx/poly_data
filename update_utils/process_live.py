@@ -248,6 +248,7 @@ def _count_csv_data_rows(path: str, header_len: int, offset: int) -> int:
 
 def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
     """Verify header, newline row boundary, last committed row identity, and row count at `offset` BEFORE truncation."""
+    file_size = os.path.getsize(path)
     with open(path, "rb") as fh:
         header = fh.readline()
         if not header or not header.endswith(b"\n"):
@@ -274,6 +275,12 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
         raise RuntimeError(
             f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_rows ({expected_rows}) "
             f"contradicts orders_rows_processed ({saved['orders_rows_processed']}); refusing to truncate"
+        )
+    if file_size > offset and not _is_strict_int(expected_rows):
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: refusing to truncate {path} from "
+            f"{file_size:,} to {offset:,} bytes without committed row count proof "
+            "(output_rows or orders_rows_processed)"
         )
     if offset == len(header):
         if expected_rows == 0:

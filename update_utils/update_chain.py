@@ -224,9 +224,17 @@ def _validate_csv_boundary(
     *,
     start_block: Optional[int] = None,
     backfill_plan: Optional[dict] = None,
+    legacy_no_offset: bool = False,
 ) -> list[str]:
     """Verify exact CSV schema (8- or 10-column), newline row boundary, final committed row, and
-    uncommitted tail block boundaries at `offset` (or EOF) BEFORE appending or truncating."""
+    uncommitted tail block boundaries at `offset` (or EOF) BEFORE appending or truncating.
+
+    Rejects any ambiguous recovery boundary:
+    - 8-column legacy CSVs lack `blockNumber`/`logIndex`, so neither truncation past `offset` nor
+      adopting an offset-less cursor onto a non-empty CSV can be proven safe.
+    - 10-column CSVs never truncate any complete row with `blockNumber < start_block` (even when a
+      partial-exchange `backfill_plan` is pending, because `orderFilled.csv` has no exchange column
+      and rows `< start_block` may belong to already-covered exchanges that will not be replayed)."""
     file_size = os.path.getsize(path)
     end_off = file_size if offset is None else offset
     with open(path, "rb") as fh:
@@ -249,6 +257,17 @@ def _validate_csv_boundary(
             )
     has_blk_col = ("blockNumber" in hdr_cols and "logIndex" in hdr_cols)
     blk_idx = hdr_cols.index("blockNumber") if has_blk_col else -1
+    if not has_blk_col:
+        if file_size > end_off:
+            raise RuntimeError(
+                f"Ambiguous recovery boundary in legacy 8-column CSV {path}: refusing to truncate "
+                f"{file_size - end_off:,} bytes past csv_bytes={end_off:,} without blockNumber/logIndex proof"
+            )
+        if legacy_no_offset and end_off > len(header):
+            raise RuntimeError(
+                f"Ambiguous recovery boundary in legacy 8-column CSV {path}: cursor lacks csv_bytes "
+                f"and CSV lacks blockNumber/logIndex to prove no interrupted fill exists at/after block {start_block}"
+            )
     if end_off > len(header):
         last_line = _read_last_line_before(path, end_off).strip()
         if not last_line:
@@ -272,26 +291,45 @@ def _validate_csv_boundary(
                     f"cursor last_block={start_block}; refusing to adopt uncommitted rows and duplicate fills"
                 )
     if file_size > end_off and has_blk_col and start_block is not None:
-        # Before truncating bytes past `end_off`, verify the tail does NOT begin with an already-committed row!
-        next_line, has_nl = _read_first_line_at(path, end_off)
-        if has_nl and next_line.strip():
-            next_row = next(csv.reader([next_line]), [])
-            if len(next_row) == len(hdr_cols):
-                try:
-                    next_bn = int(next_row[blk_idx])
-                except Exception:
-                    next_bn = None
-                resume_floor = (
-                    int(backfill_plan["from_block"])
-                    if isinstance(backfill_plan, dict) and backfill_plan.get("from_block") is not None
-                    else int(start_block)
+        # Inspect EVERY line in the tail `[end_off, file_size)` before truncating!
+        # Any complete row with `blockNumber < start_block` falls inside committed data (or is
+        # ambiguous across exchanges during a partial-exchange backfill) and MUST NOT be truncated.
+        with open(path, "rb") as fh:
+            fh.seek(end_off)
+            tail_raw = fh.read()
+        tail_lines = tail_raw.splitlines(keepends=True)
+        n_tail = len(tail_lines)
+        for tidx, raw_tln in enumerate(tail_lines):
+            is_last_unterminated = (tidx == n_tail - 1) and (not raw_tln.endswith(b"\n"))
+            txt_tln = raw_tln.rstrip(b"\r\n").decode("utf-8", errors="replace").strip()
+            if not txt_tln:
+                if is_last_unterminated:
+                    continue
+                raise RuntimeError(
+                    f"Ambiguous/malformed empty line in uncommitted tail of {path} past byte {end_off}"
                 )
-                if next_bn is not None and next_bn < resume_floor:
-                    raise RuntimeError(
-                        f"Malformed cursor csv_bytes ({end_off}) falls inside committed data in {path}: "
-                        f"following row has blockNumber={next_bn} < resume boundary {resume_floor}; "
-                        "refusing to truncate committed fills"
-                    )
+            trow = next(csv.reader([txt_tln]), [])
+            if len(trow) != len(hdr_cols):
+                if is_last_unterminated:
+                    continue
+                raise RuntimeError(
+                    f"Ambiguous/malformed row in tail of {path} past byte {end_off}: "
+                    f"expected {len(hdr_cols)} columns, got {len(trow)}"
+                )
+            try:
+                tbn = int(trow[blk_idx])
+            except Exception as exc:
+                if is_last_unterminated:
+                    continue
+                raise RuntimeError(
+                    f"Malformed non-integer blockNumber in tail of {path} past byte {end_off}"
+                ) from exc
+            if tbn < int(start_block):
+                raise RuntimeError(
+                    f"Malformed cursor csv_bytes ({end_off}) falls inside committed data in {path}: "
+                    f"following row has blockNumber={tbn} < start_block={start_block}; "
+                    "refusing to truncate committed or cross-exchange fills"
+                )
     return hdr_cols
 
 
@@ -566,6 +604,7 @@ async def _run() -> None:
                 cur_sz,
                 start_block=start_block,
                 backfill_plan=backfill_plan,
+                legacy_no_offset=True,
             )
         else:
             raise RuntimeError(
@@ -631,6 +670,7 @@ async def _run() -> None:
                 size,
                 start_block=start_block,
                 backfill_plan=backfill_plan,
+                legacy_no_offset=True,
             )
             _save_cursor(start_block, size, exchanges=covered, backfill=state.get("backfill"))
             committed_bytes = size

@@ -701,3 +701,63 @@ class TestRunUpgradeCatchup:
         }))
         with pytest.raises(RuntimeError, match="exact 8-column or 10-column schema"):
             asyncio.run(uc._run())
+
+    def test_codex_r8_rejects_ambiguous_8col_and_cross_exchange_backfill_boundaries(self, tmp_path, monkeypatch):
+        """Codex R8 P1 #2:
+        1) 8-col CSV with early row-aligned csv_bytes MUST reject truncation (never drop fill 2).
+        2) 8-col CSV without csv_bytes MUST reject offset-less adoption (never duplicate interrupted fill).
+        3) 10-col CSV with CTF block +8, +10 cursor (single-exchange backfill pending), and offset after +5
+           MUST reject truncating committed CTF block +8."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called on ambiguous recovery boundaries")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+
+        # 1. 8-column CSV with early row-aligned offset -> MUST reject truncation!
+        hdr8 = ",".join(uc.COLUMNS[:8]) + "\n"
+        e1 = "2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh1\n"
+        e2 = "2026-01-01 00:00:01,0xm,0,2,0xt,1,2,0xh2\n"
+        out_csv.write_text(hdr8 + e1 + e2)
+        before8 = out_csv.read_bytes()
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "csv_bytes": len((hdr8 + e1).encode()),
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="Ambiguous recovery boundary in legacy 8-column CSV"):
+            asyncio.run(uc._run())
+        assert out_csv.read_bytes() == before8
+
+        # 2. 8-column CSV without csv_bytes -> MUST reject ambiguous offset-less adoption!
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="Ambiguous recovery boundary in legacy 8-column CSV"):
+            asyncio.run(uc._run())
+        assert out_csv.read_bytes() == before8
+
+        # 3. 10-column CSV with CTF block +8, +10 cursor (backfill pending for NegRisk/V3), offset after +5 -> REJECT!
+        hdr10 = ",".join(uc.COLUMNS) + "\n"
+        r5 = f"2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh1,{uc.V2_GENESIS_BLOCK + 5},1\n"
+        r8 = f"2026-01-01 00:00:01,0xm,0,2,0xt,1,2,0xh2,{uc.V2_GENESIS_BLOCK + 8},2\n"
+        out_csv.write_text(hdr10 + r5 + r8)
+        before10 = out_csv.read_bytes()
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "csv_bytes": len((hdr10 + r5).encode()),
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+        }))
+        with pytest.raises(RuntimeError, match="falls inside committed data"):
+            asyncio.run(uc._run())
+        assert out_csv.read_bytes() == before10
+
