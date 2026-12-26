@@ -198,35 +198,89 @@ def _save_process_cursor(marker: dict) -> None:
     os.replace(tmp, PROCESS_CURSOR_FILE)
 
 
+def _is_strict_int(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _last_processed_marker():
-    if os.path.isfile(PROCESS_CURSOR_FILE) and os.path.exists(TRADES_CSV):
+    if os.path.exists(PROCESS_CURSOR_FILE):
         try:
             with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
                 saved = json.load(f)
         except Exception as exc:
             raise RuntimeError(f"Unreadable process cursor {PROCESS_CURSOR_FILE}: {exc}") from exc
-        if not isinstance(saved, dict):
-            raise RuntimeError(f"Malformed process cursor {PROCESS_CURSOR_FILE}")
+        if not isinstance(saved, dict) or not saved:
+            raise RuntimeError(f"Malformed process cursor {PROCESS_CURSOR_FILE}: empty or non-object")
+
         out_bytes = saved.get("output_bytes")
-        if isinstance(out_bytes, int) and out_bytes >= 0:
-            cur_size = os.path.getsize(TRADES_CSV)
-            if cur_size > out_bytes:
-                os.truncate(TRADES_CSV, out_bytes)
-                print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
-            elif cur_size < out_bytes:
-                raise RuntimeError(
-                    f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
-                    f"({out_bytes:,} bytes); refusing to resume over truncated output"
-                )
-            if out_bytes == 0 and saved.get("orders_rows_processed") == 0:
-                return None
-        if (
-            (saved.get("blockNumber") is not None and saved.get("logIndex") is not None)
-            or saved.get("transactionHash")
-        ):
-            if saved.get("timestamp") is not None:
+        if out_bytes is not None and (not _is_strict_int(out_bytes) or out_bytes < 0):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid output_bytes={out_bytes!r}"
+            )
+        rows_proc = saved.get("orders_rows_processed")
+        if rows_proc is not None and (not _is_strict_int(rows_proc) or rows_proc < 0):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid orders_rows_processed={rows_proc!r}"
+            )
+        blk = saved.get("blockNumber")
+        lidx = saved.get("logIndex")
+        if blk is not None and (not _is_strict_int(blk) or blk < 0):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid blockNumber={blk!r}"
+            )
+        if lidx is not None and (not _is_strict_int(lidx) or lidx < 0):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid logIndex={lidx!r}"
+            )
+        if (blk is None) != (lidx is None):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: blockNumber and logIndex must both be set"
+            )
+        tx = saved.get("transactionHash")
+        if tx is not None and (not isinstance(tx, str) or not tx.strip()):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid transactionHash={tx!r}"
+            )
+
+        is_initial_empty = (out_bytes == 0 and rows_proc == 0)
+        has_resume_marker = (blk is not None and lidx is not None) or bool(tx)
+        if not is_initial_empty and not has_resume_marker:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: missing resume marker"
+            )
+        if saved.get("timestamp") is not None:
+            try:
                 saved["timestamp"] = pd.to_datetime(saved["timestamp"])
-            return saved
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid timestamp"
+                ) from exc
+
+        # Validate & reconcile output_bytes strictly AFTER validating the entire marker!
+        if out_bytes is not None:
+            if not os.path.exists(TRADES_CSV):
+                if out_bytes > 0:
+                    raise RuntimeError(
+                        f"{TRADES_CSV} is missing while cursor expects {out_bytes:,} committed bytes"
+                    )
+            else:
+                cur_size = os.path.getsize(TRADES_CSV)
+                if cur_size > out_bytes:
+                    os.truncate(TRADES_CSV, out_bytes)
+                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
+                elif cur_size < out_bytes:
+                    raise RuntimeError(
+                        f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
+                        f"({out_bytes:,} bytes); refusing to resume over truncated output"
+                    )
+            if is_initial_empty:
+                return None
+
+        if not os.path.exists(TRADES_CSV):
+            raise RuntimeError(
+                f"{TRADES_CSV} is missing while process cursor {PROCESS_CURSOR_FILE} has committed marker"
+            )
+        return saved
     if not os.path.exists(TRADES_CSV):
         return None
     last_line = _read_last_line(TRADES_CSV).strip()
@@ -351,7 +405,7 @@ def process_live() -> None:
     last = _last_processed_marker()
     if last:
         print(f"📍 Resuming after {last['timestamp']}  ({last['transactionHash'][:16]}…)")
-        if os.path.isfile(TRADES_CSV) and not isinstance(last.get("output_bytes"), int):
+        if os.path.isfile(TRADES_CSV) and not _is_strict_int(last.get("output_bytes")):
             # Migrate pre-80268d6 cursor (or legacy trades.csv without cursor) to record
             # committed output_bytes BEFORE appending any new rows so an interrupt on the
             # first append after upgrade truncates cleanly without duplicating fills.
@@ -405,7 +459,7 @@ def process_live() -> None:
         if not resumed:
             target_offset = last.get("orders_rows_processed")
             if (
-                isinstance(target_offset, int)
+                _is_strict_int(target_offset)
                 and target_offset > 0
                 and (last.get("blockNumber") is None or "blockNumber" not in chunk.columns)
             ):

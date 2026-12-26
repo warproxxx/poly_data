@@ -312,3 +312,43 @@ def test_upgrade_from_3f50083_without_output_bytes_migrates_before_first_append(
     plive.process_live()
     out = pl.read_csv(trades_csv)
     assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])
+
+
+def test_rejects_boolean_output_bytes_and_empty_or_incomplete_cursor_without_truncating(tmp_path, monkeypatch):
+    """Codex R4 P1: output_bytes=false must NOT be treated as 0 (which previously truncated [1,3,5] to [5]),
+    and empty/malformed markers must raise RuntimeError before touching trades.csv."""
+    import json
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xtx1,90000001,5\n"
+        "1780000001,0xm,0,3000000,0xt,1001,6000000,0xtx2,90000002,6\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    plive.process_live()
+    before_bytes = trades_csv.read_bytes()
+    orig_cur = json.loads(cursor_json.read_text())
+
+    # 1. Boolean output_bytes=false MUST raise RuntimeError AND leave trades.csv completely untouched!
+    bad_bool = dict(orig_cur, output_bytes=False)
+    cursor_json.write_text(json.dumps(bad_bool))
+    with pytest.raises(RuntimeError, match="invalid output_bytes"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    # 2. Empty {} cursor or marker missing resume key MUST raise RuntimeError without truncating!
+    for bad_payload in ({}, {"output_bytes": 0}, {"output_bytes": True}, {"blockNumber": True, "logIndex": 1}):
+        cursor_json.write_text(json.dumps(bad_payload))
+        with pytest.raises(RuntimeError, match="Malformed process cursor"):
+            plive.process_live()
+        assert trades_csv.read_bytes() == before_bytes

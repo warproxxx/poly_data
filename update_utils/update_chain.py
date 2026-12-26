@@ -106,6 +106,10 @@ def _normalize_exchanges(addresses: Optional[Iterable[str]]) -> list[str]:
     return out
 
 
+def _is_strict_int(val) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _load_cursor_state() -> dict:
     """Load full cursor state (last_block, csv_bytes, covered exchanges, pending backfill).
 
@@ -119,23 +123,43 @@ def _load_cursor_state() -> dict:
                 state = json.load(f)
         except Exception as exc:
             raise RuntimeError(f"Unreadable cursor file {CURSOR_FILE}: {exc}") from exc
-        if not isinstance(state, dict):
-            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}")
+        if not isinstance(state, dict) or "last_block" not in state:
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: missing last_block")
         last = state.get("last_block")
-        if isinstance(last, int) and last >= V2_GENESIS_BLOCK:
-            cb = state.get("csv_bytes")
-            raw_ex = state.get("exchanges")
-            if isinstance(raw_ex, list) and raw_ex:
-                covered = _normalize_exchanges(raw_ex)
-            else:
-                # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
-                covered = [CTF_EXCHANGE_V2]
-            bf = state.get("backfill")
+        if not _is_strict_int(last) or last < 0:
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid last_block={last!r}")
+        cb = state.get("csv_bytes")
+        if cb is not None and (not _is_strict_int(cb) or cb < 0):
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid csv_bytes={cb!r}")
+        raw_ex = state.get("exchanges")
+        if raw_ex is not None:
+            if not isinstance(raw_ex, list) or not raw_ex or not all(isinstance(x, str) and x.strip() for x in raw_ex):
+                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid exchanges={raw_ex!r}")
+            covered = _normalize_exchanges(raw_ex)
+        else:
+            # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
+            covered = [CTF_EXCHANGE_V2]
+        bf = state.get("backfill")
+        if bf is not None:
             if not isinstance(bf, dict):
-                bf = None
+                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill")
+            bf_next = bf.get("next_block")
+            bf_to = bf.get("to_block")
+            bf_addrs = bf.get("addresses")
+            if (
+                not _is_strict_int(bf_next)
+                or bf_next < 0
+                or not _is_strict_int(bf_to)
+                or bf_to < 0
+                or not isinstance(bf_addrs, list)
+                or not bf_addrs
+                or not all(isinstance(a, str) and a.strip() for a in bf_addrs)
+            ):
+                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill fields")
+        if last >= V2_GENESIS_BLOCK:
             return {
                 "last_block": last,
-                "csv_bytes": cb if isinstance(cb, int) else None,
+                "csv_bytes": cb,
                 "exchanges": covered,
                 "backfill": bf,
             }

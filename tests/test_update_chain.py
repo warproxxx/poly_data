@@ -541,3 +541,31 @@ class TestRunUpgradeCatchup:
         cur_json.write_text(json.dumps(cur_data))
         with pytest.raises(RuntimeError, match="shorter than committed cursor"):
             asyncio.run(uc._run())
+
+    def test_rejects_empty_dict_and_boolean_offsets_without_duplicating(self, tmp_path, monkeypatch):
+        """Codex R4 P1: {} must NOT be accepted as a legacy cursor (which previously duplicated the first fill),
+        and boolean last_block / csv_bytes / backfill fields must raise RuntimeError before migration or truncation."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh,84902358,1\n")
+        before_bytes = out_csv.read_bytes()
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        for bad in (
+            {},
+            {"last_block": False},
+            {"last_block": True},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": False},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": True},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": -1},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "exchanges": []},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "backfill": {"addresses": [uc.EXCHANGE_V3], "next_block": False, "to_block": 100}},
+        ):
+            cur_json.write_text(json.dumps(bad))
+            with pytest.raises(RuntimeError, match="Malformed cursor file"):
+                asyncio.run(uc._run())
+            assert out_csv.read_bytes() == before_bytes
