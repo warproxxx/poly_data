@@ -260,3 +260,55 @@ def test_interrupt_on_initial_write_before_first_cursor_commit_truncates_cleanly
     plive.process_live()
     out = pl.read_csv(trades_csv)
     assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])
+
+
+def test_upgrade_from_3f50083_without_output_bytes_migrates_before_first_append(tmp_path, monkeypatch):
+    """Codex R3 P1: interrupting the very first append after upgrading from a 3f50083
+    process_cursor.json (lacking output_bytes) must migrate output_bytes first so
+    restart truncates the uncommitted tail and yields exact [1, 3, 5] (never [1, 3, 5, 5])."""
+    import json
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xtx1,90000001,5\n"
+        "1780000001,0xm,0,3000000,0xt,1001,6000000,0xtx2,90000002,6\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    plive.process_live()
+    # Downgrade cursor to exact 3f50083 format (strip output_bytes)
+    cur = json.loads(cursor_json.read_text())
+    cur.pop("output_bytes", None)
+    cursor_json.write_text(json.dumps(cur))
+
+    # Append fill 5, then crash on the post-append cursor save (allowing the pre-append migration save!)
+    with open(orders_csv, "a") as f:
+        f.write("1780000002,0xm,0,5000000,0xt,1001,10000000,0xtx3,90000003,7\n")
+
+    real_save = plive._save_process_cursor
+    saves = {"n": 0}
+
+    def allow_migration_crash_post_append(marker):
+        saves["n"] += 1
+        if saves["n"] == 1:
+            return real_save(marker)  # pre-append byte migration
+        raise RuntimeError("crash after first upgraded append before cursor rename")
+
+    monkeypatch.setattr(plive, "_save_process_cursor", allow_migration_crash_post_append)
+    with pytest.raises(RuntimeError, match="crash after first upgraded append"):
+        plive.process_live()
+
+    # Restart cleanly -> must yield exact [1, 3, 5] with zero duplication!
+    monkeypatch.setattr(plive, "_save_process_cursor", real_save)
+    plive.process_live()
+    out = pl.read_csv(trades_csv)
+    assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])

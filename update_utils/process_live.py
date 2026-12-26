@@ -203,29 +203,30 @@ def _last_processed_marker():
         try:
             with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
                 saved = json.load(f)
-        except Exception:
-            saved = None
-        if isinstance(saved, dict):
-            out_bytes = saved.get("output_bytes")
-            if isinstance(out_bytes, int) and out_bytes >= 0:
-                cur_size = os.path.getsize(TRADES_CSV)
-                if cur_size > out_bytes:
-                    os.truncate(TRADES_CSV, out_bytes)
-                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
-                elif cur_size < out_bytes:
-                    raise RuntimeError(
-                        f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
-                        f"({out_bytes:,} bytes); refusing to resume over truncated output"
-                    )
-                if out_bytes == 0 and saved.get("orders_rows_processed") == 0:
-                    return None
-            if (
-                (saved.get("blockNumber") is not None and saved.get("logIndex") is not None)
-                or saved.get("transactionHash")
-            ):
-                if saved.get("timestamp") is not None:
-                    saved["timestamp"] = pd.to_datetime(saved["timestamp"])
-                return saved
+        except Exception as exc:
+            raise RuntimeError(f"Unreadable process cursor {PROCESS_CURSOR_FILE}: {exc}") from exc
+        if not isinstance(saved, dict):
+            raise RuntimeError(f"Malformed process cursor {PROCESS_CURSOR_FILE}")
+        out_bytes = saved.get("output_bytes")
+        if isinstance(out_bytes, int) and out_bytes >= 0:
+            cur_size = os.path.getsize(TRADES_CSV)
+            if cur_size > out_bytes:
+                os.truncate(TRADES_CSV, out_bytes)
+                print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
+            elif cur_size < out_bytes:
+                raise RuntimeError(
+                    f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
+                    f"({out_bytes:,} bytes); refusing to resume over truncated output"
+                )
+            if out_bytes == 0 and saved.get("orders_rows_processed") == 0:
+                return None
+        if (
+            (saved.get("blockNumber") is not None and saved.get("logIndex") is not None)
+            or saved.get("transactionHash")
+        ):
+            if saved.get("timestamp") is not None:
+                saved["timestamp"] = pd.to_datetime(saved["timestamp"])
+            return saved
     if not os.path.exists(TRADES_CSV):
         return None
     last_line = _read_last_line(TRADES_CSV).strip()
@@ -350,6 +351,16 @@ def process_live() -> None:
     last = _last_processed_marker()
     if last:
         print(f"📍 Resuming after {last['timestamp']}  ({last['transactionHash'][:16]}…)")
+        if os.path.isfile(TRADES_CSV) and not isinstance(last.get("output_bytes"), int):
+            # Migrate pre-80268d6 cursor (or legacy trades.csv without cursor) to record
+            # committed output_bytes BEFORE appending any new rows so an interrupt on the
+            # first append after upgrade truncates cleanly without duplicating fills.
+            migrated = dict(last)
+            if migrated.get("timestamp") is not None:
+                migrated["timestamp"] = str(migrated["timestamp"])
+            migrated["output_bytes"] = os.path.getsize(TRADES_CSV)
+            _save_process_cursor(migrated)
+            last["output_bytes"] = migrated["output_bytes"]
     else:
         print("⚠ No existing trades.csv — processing from beginning")
 

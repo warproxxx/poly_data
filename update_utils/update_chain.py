@@ -113,30 +113,32 @@ def _load_cursor_state() -> dict:
     CTF_EXCHANGE_V2 was queried, so we treat their covered set as `[CTF_EXCHANGE_V2]`
     and automatically catch up Neg Risk V2 + Exchange V3 up to `last_block - 1`.
     """
-    if os.path.isfile(CURSOR_FILE):
+    if os.path.exists(CURSOR_FILE):
         try:
             with open(CURSOR_FILE) as f:
                 state = json.load(f)
-            last = state.get("last_block")
-            if isinstance(last, int) and last >= V2_GENESIS_BLOCK:
-                cb = state.get("csv_bytes")
-                raw_ex = state.get("exchanges")
-                if isinstance(raw_ex, list) and raw_ex:
-                    covered = _normalize_exchanges(raw_ex)
-                else:
-                    # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
-                    covered = [CTF_EXCHANGE_V2]
-                bf = state.get("backfill")
-                if not isinstance(bf, dict):
-                    bf = None
-                return {
-                    "last_block": last,
-                    "csv_bytes": cb if isinstance(cb, int) else None,
-                    "exchanges": covered,
-                    "backfill": bf,
-                }
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Unreadable cursor file {CURSOR_FILE}: {exc}") from exc
+        if not isinstance(state, dict):
+            raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}")
+        last = state.get("last_block")
+        if isinstance(last, int) and last >= V2_GENESIS_BLOCK:
+            cb = state.get("csv_bytes")
+            raw_ex = state.get("exchanges")
+            if isinstance(raw_ex, list) and raw_ex:
+                covered = _normalize_exchanges(raw_ex)
+            else:
+                # Legacy single-contract cursor only covered CTF_EXCHANGE_V2.
+                covered = [CTF_EXCHANGE_V2]
+            bf = state.get("backfill")
+            if not isinstance(bf, dict):
+                bf = None
+            return {
+                "last_block": last,
+                "csv_bytes": cb if isinstance(cb, int) else None,
+                "exchanges": covered,
+                "backfill": bf,
+            }
     return {
         "last_block": V2_GENESIS_BLOCK,
         "csv_bytes": None,
@@ -172,6 +174,8 @@ def _save_cursor(
     tmp = CURSOR_FILE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, CURSOR_FILE)
 
 
@@ -339,6 +343,7 @@ async def _stream_range(
                 decoded = [r[:8] for r in decoded]
             writer.writerows(decoded)
             out.flush()
+            os.fsync(out.fileno())
             total += len(logs)
 
         # Never advance past requested to_block + 1 even if provider sends a larger next_block
@@ -396,16 +401,42 @@ async def _run() -> None:
     new_file = not os.path.isfile(OUTPUT_FILE)
     write_extra_cols = True
     if new_file:
+        if os.path.isfile(CURSOR_FILE) and committed_bytes is not None and committed_bytes > 0:
+            raise RuntimeError(
+                f"{OUTPUT_FILE} is missing while cursor expects {committed_bytes:,} committed bytes; "
+                "refusing to write a truncated output CSV"
+            )
         with open(OUTPUT_FILE, "w", newline="") as f:
             csv.writer(f).writerow(COLUMNS)
+            f.flush()
+            os.fsync(f.fileno())
+            header_bytes = os.fstat(f.fileno()).st_size
+        # Checkpoint header byte length BEFORE streaming batch 1 so an interrupt between
+        # first write and first cursor commit truncates the uncommitted batch cleanly.
+        _save_cursor(start_block, header_bytes, exchanges=covered, backfill=state.get("backfill"))
+        committed_bytes = header_bytes
     else:
+        size = os.path.getsize(OUTPUT_FILE)
         if committed_bytes is not None:
             # Drop any rows written past the last committed batch (interrupted run),
-            # so resuming from start_block can't duplicate them. Shrink only.
-            size = os.path.getsize(OUTPUT_FILE)
+            # so resuming from start_block can't duplicate them. Reject short CSVs.
             if size > committed_bytes:
                 os.truncate(OUTPUT_FILE, committed_bytes)
                 print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
+            elif size < committed_bytes:
+                raise RuntimeError(
+                    f"{OUTPUT_FILE} ({size:,} bytes) is shorter than committed cursor "
+                    f"({committed_bytes:,} bytes); refusing to append over truncated output"
+                )
+        elif os.path.isfile(CURSOR_FILE):
+            # Migrate legacy cursor without csv_bytes before appending new batches.
+            _save_cursor(start_block, size, exchanges=covered, backfill=state.get("backfill"))
+            committed_bytes = size
+        elif size > 0:
+            raise RuntimeError(
+                f"{OUTPUT_FILE} already exists ({size:,} bytes) without {CURSOR_FILE}; "
+                "refusing to restart from genesis and duplicate fills"
+            )
         # Preserve legacy 8-column header alignment when appending to an existing pre-v2 CSV
         try:
             with open(OUTPUT_FILE, "r", newline="") as hf:

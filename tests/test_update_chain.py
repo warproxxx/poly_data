@@ -466,3 +466,78 @@ class TestRunUpgradeCatchup:
         assert final_state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
         assert "backfill" not in final_state
         assert final_state["last_block"] == uc.V2_GENESIS_BLOCK + 61
+
+    def test_first_checkpoint_interrupt_unreadable_cursor_and_short_csv_rejected(self, tmp_path, monkeypatch):
+        """Codex R3 P1:
+        1) Interrupting before the very first batch cursor commit must truncate back to the
+           checkpointed CSV header on restart so zero fills are duplicated.
+        2) One unreadable/corrupt cursor_state.json read failure must abort (never fall back to genesis).
+        3) A CSV shorter than committed csv_bytes must be rejected."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class OneFillClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 30  # safe_height = +10
+            async def stream(self, query, cfg):
+                bn = uc.V2_GENESIS_BLOCK + 5
+                log = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=bn, log_index=1)
+                return FakeReceiver([types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 11,
+                    data=types.SimpleNamespace(
+                        blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_000_000)],
+                        logs=[log],
+                    ),
+                )])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", OneFillClient)
+
+        # 1. Allow header checkpoint save, then crash on first batch cursor commit AFTER rows written to CSV!
+        real_save = uc._save_cursor
+        saves = {"n": 0}
+
+        def crash_on_first_batch_commit(*args, **kwargs):
+            saves["n"] += 1
+            if saves["n"] == 1:
+                return real_save(*args, **kwargs)  # header checkpoint
+            raise RuntimeError("simulated power loss before first batch cursor commit")
+
+        monkeypatch.setattr(uc, "_save_cursor", crash_on_first_batch_commit)
+        with pytest.raises(RuntimeError, match="simulated power loss"):
+            asyncio.run(uc._run())
+
+        # Uncommitted row is on disk while cursor is checkpointed at header bytes
+        assert len(out_csv.read_text().strip().splitlines()) == 2
+
+        # Restart cleanly -> truncates uncommitted row and writes fill ONCE (header + 1 row, zero duplicate!)
+        monkeypatch.setattr(uc, "_save_cursor", real_save)
+        asyncio.run(uc._run())
+        assert len(out_csv.read_text().strip().splitlines()) == 2
+
+        # 2. Corrupt/unreadable cursor_state.json -> MUST raise RuntimeError, never re-backfill from genesis!
+        saved_cursor_text = cur_json.read_text()
+        cur_json.write_text("{corrupt-json")
+        with pytest.raises(RuntimeError, match="Unreadable cursor file"):
+            asyncio.run(uc._run())
+        cur_json.write_text(saved_cursor_text)
+
+        # 3. Short CSV (shorter than committed csv_bytes) -> MUST raise RuntimeError!
+        out_csv.write_text("short\n")
+        cur_data = json.loads(cur_json.read_text())
+        cur_data["last_block"] = uc.V2_GENESIS_BLOCK + 5  # ensure _run doesn't return early as up-to-date
+        cur_json.write_text(json.dumps(cur_data))
+        with pytest.raises(RuntimeError, match="shorter than committed cursor"):
+            asyncio.run(uc._run())
