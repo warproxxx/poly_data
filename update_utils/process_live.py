@@ -246,8 +246,127 @@ def _count_csv_data_rows(path: str, header_len: int, offset: int) -> int:
     return count
 
 
+def _read_orders_row_at(orders_path: str, one_based_row: int) -> tuple[list[str], dict[str, str]]:
+    """Stream-read the exact 1-based data row `one_based_row` from `orderFilled.csv` without loading the full file."""
+    if one_based_row <= 0:
+        raise RuntimeError(f"Invalid expected orders row index {one_based_row}")
+    with open(orders_path, "r", encoding="utf-8", newline="") as fh:
+        rdr = csv.reader(fh)
+        header = next(rdr, None)
+        if not header or "timestamp" not in header or "transactionHash" not in header:
+            raise RuntimeError(f"Malformed orders CSV header in {orders_path}")
+        for idx, row in enumerate(rdr, start=1):
+            if idx == one_based_row:
+                if len(row) != len(header):
+                    raise RuntimeError(
+                        f"Malformed orders CSV row {one_based_row} in {orders_path}: "
+                        f"expected {len(header)} columns, got {len(row)}"
+                    )
+                return header, dict(zip(header, row))
+    raise RuntimeError(
+        f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed row count ({one_based_row}) "
+        f"exceeds data rows in {orders_path}; refusing to truncate or resume"
+    )
+
+
+def _orders_row_trade_amounts(ord_row: dict[str, str]) -> tuple[float, float]:
+    """Derive exact `(usd_amount, token_amount)` matching `_processed_df` for cross-checking a row."""
+    m_aid = str(ord_row.get("makerAssetId") or "").strip()
+    m_amt = int(ord_row["makerAmountFilled"]) / 1e6
+    t_amt = int(ord_row["takerAmountFilled"]) / 1e6
+    if m_aid == "0":
+        return m_amt, t_amt
+    return t_amt, m_amt
+
+
+def _validate_cursor_against_orders(
+    orders_path: str,
+    trades_path: str,
+    trades_offset: int,
+    saved: dict,
+    expected_rows: int,
+    trades_hdr_cols: list[str],
+    trades_last_row: list[str],
+) -> None:
+    """Cross-check that 1-based row `expected_rows` in `orderFilled.csv` matches BOTH the cursor
+    marker (`blockNumber`, `logIndex`, `transactionHash`, `timestamp`, `maker`, `taker`) AND the
+    final committed trade row in `trades.csv` at `trades_offset` BEFORE truncating or resuming."""
+    if not os.path.exists(orders_path):
+        return
+    ord_hdr, ord_row = _read_orders_row_at(orders_path, expected_rows)
+    try:
+        ord_ts = pd.to_datetime(int(ord_row["timestamp"]), unit="s")
+    except Exception as exc:
+        raise RuntimeError(f"Malformed timestamp at row {expected_rows} in {orders_path}") from exc
+    exp_ts = saved.get("timestamp")
+    if exp_ts is not None and ord_ts != pd.to_datetime(exp_ts):
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: orderFilled row {expected_rows} has "
+            f"timestamp={ord_ts}, expected {exp_ts}; refusing to truncate or resume"
+        )
+    exp_tx = saved.get("transactionHash")
+    if exp_tx and ord_row.get("transactionHash") != exp_tx:
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: orderFilled row {expected_rows} has "
+            f"transactionHash={ord_row.get('transactionHash')!r}, expected {exp_tx!r}; refusing to truncate or resume"
+        )
+    for k_addr in ("maker", "taker"):
+        exp_a = saved.get(k_addr)
+        if exp_a and ord_row.get(k_addr) != exp_a:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: orderFilled row {expected_rows} has "
+                f"{k_addr}={ord_row.get(k_addr)!r}, expected {exp_a!r}; refusing to truncate or resume"
+            )
+    if (
+        saved.get("blockNumber") is not None
+        and saved.get("logIndex") is not None
+        and "blockNumber" in ord_hdr
+        and "logIndex" in ord_hdr
+    ):
+        try:
+            ord_bn = int(ord_row["blockNumber"])
+            ord_li = int(ord_row["logIndex"])
+        except Exception as exc:
+            raise RuntimeError(
+                f"Malformed blockNumber/logIndex at row {expected_rows} in {orders_path}"
+            ) from exc
+        if ord_bn != int(saved["blockNumber"]) or ord_li != int(saved["logIndex"]):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: orderFilled row {expected_rows} is "
+                f"({ord_bn}, {ord_li}), expected ({saved['blockNumber']}, {saved['logIndex']}); "
+                "refusing to truncate or duplicate fills"
+            )
+    # Cross-check exact amounts/counterparties between orderFilled row N and trades.csv row N!
+    if "maker" in trades_hdr_cols and trades_last_row[trades_hdr_cols.index("maker")] != ord_row.get("maker"):
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: trades.csv row {expected_rows} maker mismatch; "
+            "refusing to truncate or resume"
+        )
+    if "taker" in trades_hdr_cols and trades_last_row[trades_hdr_cols.index("taker")] != ord_row.get("taker"):
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: trades.csv row {expected_rows} taker mismatch; "
+            "refusing to truncate or resume"
+        )
+    if "usd_amount" in trades_hdr_cols and "token_amount" in trades_hdr_cols:
+        try:
+            exp_usd, exp_tok = _orders_row_trade_amounts(ord_row)
+            got_usd = float(trades_last_row[trades_hdr_cols.index("usd_amount")])
+            got_tok = float(trades_last_row[trades_hdr_cols.index("token_amount")])
+        except Exception as exc:
+            raise RuntimeError(
+                f"Malformed trade amounts at byte {trades_offset} in {trades_path}"
+            ) from exc
+        if abs(got_usd - exp_usd) > 1e-6 or abs(got_tok - exp_tok) > 1e-6:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: trades.csv row {expected_rows} amounts "
+                f"({got_usd}, {got_tok}) contradict orderFilled row {expected_rows} ({exp_usd}, {exp_tok}); "
+                "refusing to truncate or resume"
+            )
+
+
 def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
-    """Verify header, newline row boundary, last committed row identity, and row count at `offset` BEFORE truncation."""
+    """Verify header, newline row boundary, last committed row identity, row count, and exact
+    1-to-1 alignment with `orderFilled.csv` at `offset` BEFORE truncation."""
     file_size = os.path.getsize(path)
     with open(path, "rb") as fh:
         header = fh.readline()
@@ -266,6 +385,7 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
                 f"Malformed process cursor output_bytes ({offset}) does not align to a row boundary in {path}"
             )
 
+    has_marker = (saved.get("blockNumber") is not None and saved.get("logIndex") is not None) or bool(saved.get("transactionHash"))
     expected_rows = saved.get("output_rows")
     if not _is_strict_int(expected_rows):
         # Legacy pre-R6 checkpoints (e.g. 3ee0958) lack output_rows; _processed_df is strictly 1-to-1
@@ -283,7 +403,7 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
             "(output_rows or orders_rows_processed)"
         )
     if offset == len(header):
-        if expected_rows == 0:
+        if expected_rows == 0 and not has_marker:
             return
         raise RuntimeError(
             f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes ({offset}) points to CSV header "
@@ -330,6 +450,10 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} has "
                 f"{actual_rows} rows, expected {expected_rows}; refusing to truncate"
+            )
+        if expected_rows > 0:
+            _validate_cursor_against_orders(
+                ORDERS_CSV, path, offset, saved, int(expected_rows), hdr_cols, row
             )
 
 
@@ -397,6 +521,10 @@ def _last_processed_marker():
             if rows_proc is not None and rows_proc == 0:
                 raise RuntimeError(
                     f"Malformed process cursor {PROCESS_CURSOR_FILE}: orders_rows_processed=0 contradicts resume marker"
+                )
+            if out_rows is not None and out_rows == 0:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_rows=0 contradicts committed resume marker"
                 )
             if saved.get("timestamp") is None:
                 raise RuntimeError(
@@ -599,9 +727,14 @@ def process_live() -> None:
                 with open(TRADES_CSV, "rb") as _hf:
                     _hdr_len = len(_hf.readline())
                 migrated["output_rows"] = _count_csv_data_rows(TRADES_CSV, _hdr_len, migrated["output_bytes"])
+            if not _is_strict_int(migrated.get("orders_rows_processed")):
+                migrated["orders_rows_processed"] = migrated["output_rows"]
+            # Cross-validate the migrated row count & last trade row against orderFilled.csv BEFORE saving!
+            _validate_trades_csv_prefix(TRADES_CSV, migrated["output_bytes"], migrated)
             _save_process_cursor(migrated)
             last["output_bytes"] = migrated["output_bytes"]
             last["output_rows"] = migrated["output_rows"]
+            last["orders_rows_processed"] = migrated["orders_rows_processed"]
     else:
         print("⚠ No existing trades.csv — processing from beginning")
 
@@ -660,36 +793,45 @@ def process_live() -> None:
         )
         if not resumed:
             target_offset = last.get("orders_rows_processed")
-            if (
-                _is_strict_int(target_offset)
-                and target_offset > 0
-                and (last.get("blockNumber") is None or "blockNumber" not in chunk.columns)
-            ):
+            if not _is_strict_int(target_offset):
+                target_offset = last.get("output_rows")
+            if _is_strict_int(target_offset) and target_offset > 0:
                 if rows_seen + chunk_len < target_offset:
                     rows_seen += chunk_len
                     continue
                 marker_idx = target_offset - rows_seen - 1
-                if 0 <= marker_idx < chunk_len:
-                    row_at = chunk.row(marker_idx, named=True)
-                    if (
-                        row_at.get("transactionHash") == last.get("transactionHash")
-                        and row_at.get("maker") == last.get("maker")
-                        and row_at.get("taker") == last.get("taker")
-                    ):
-                        chunk = chunk.slice(marker_idx + 1)
-                        resumed = True
-                        rows_seen += chunk_len
-                        if chunk.is_empty():
-                            continue
-                    else:
-                        marker_idx = _match_marker(chunk, last)
-                        rows_seen += chunk_len
-                        if marker_idx is None:
-                            continue
-                        chunk = chunk.slice(marker_idx + 1)
-                        resumed = True
-                        if chunk.is_empty():
-                            continue
+                if not (0 <= marker_idx < chunk_len):
+                    raise RuntimeError(
+                        f"Malformed process cursor {PROCESS_CURSOR_FILE}: target row offset {target_offset} "
+                        f"out of chunk bounds [{rows_seen}, {rows_seen + chunk_len})"
+                    )
+                row_at = chunk.row(marker_idx, named=True)
+                ok_row = (
+                    row_at.get("transactionHash") == last.get("transactionHash")
+                    and (last.get("maker") is None or row_at.get("maker") == last.get("maker"))
+                    and (last.get("taker") is None or row_at.get("taker") == last.get("taker"))
+                )
+                if (
+                    ok_row
+                    and last.get("blockNumber") is not None
+                    and last.get("logIndex") is not None
+                    and "blockNumber" in chunk.columns
+                    and "logIndex" in chunk.columns
+                ):
+                    ok_row = (
+                        int(row_at["blockNumber"]) == int(last["blockNumber"])
+                        and int(row_at["logIndex"]) == int(last["logIndex"])
+                    )
+                if not ok_row:
+                    raise RuntimeError(
+                        f"Malformed process cursor {PROCESS_CURSOR_FILE}: orderFilled row {target_offset} "
+                        "does not match committed cursor marker; refusing to skip or duplicate fills"
+                    )
+                chunk = chunk.slice(marker_idx + 1)
+                resumed = True
+                rows_seen += chunk_len
+                if chunk.is_empty():
+                    continue
             else:
                 marker_idx = _match_marker(chunk, last)
                 rows_seen += chunk_len

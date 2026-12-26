@@ -761,3 +761,132 @@ class TestRunUpgradeCatchup:
             asyncio.run(uc._run())
         assert out_csv.read_bytes() == before10
 
+    def test_codex_r9_p1_3_p1_4_p1_5_p2_1_offsetless_backfill_bounds_lagging_tail_and_overlap_dedup(self, tmp_path, monkeypatch):
+        """Codex R9 P1-3, P1-4, P1-5 & P2-1:
+        1) P1-3: Offsetless 10-col recovery with pending backfill MUST reject adopting existing rows >= bf_from.
+        2) P1-4: Invalid backfill bounds (next_block > target_to+1 or oversized to_block >= last_block) MUST fail closed.
+        3) P1-5: Lagging provider (start_block > safe_height) MUST still truncate uncommitted tail before early return.
+        4) P2-1: Overlapping provider responses returning identical (blockNumber, logIndex) twice MUST commit it once."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called on malformed/ambiguous state")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+
+        hdr10 = ",".join(uc.COLUMNS) + "\n"
+        r_dup = f"2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh1,{uc.V2_GENESIS_BLOCK + 3},3\n"
+        out_csv.write_text(hdr10 + r_dup)
+        before_bytes = out_csv.read_bytes()
+
+        # P1-3: Offsetless 10-col cursor with pending backfill starting at +1 (row at +3 >= +1) -> REJECT!
+        for cur_p13 in (
+            {
+                "last_block": uc.V2_GENESIS_BLOCK + 10,
+                "exchanges": [uc.CTF_EXCHANGE_V2],
+                "backfill": {
+                    "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+                    "next_block": uc.V2_GENESIS_BLOCK + 1,
+                    "to_block": uc.V2_GENESIS_BLOCK + 9,
+                },
+            },
+            {
+                "last_block": uc.V2_GENESIS_BLOCK + 10,
+                "exchanges": [uc.CTF_EXCHANGE_V2],
+            },
+        ):
+            cur_json.write_text(json.dumps(cur_p13))
+            with pytest.raises(RuntimeError, match="Ambiguous offset-less recovery boundary"):
+                asyncio.run(uc._run())
+            assert out_csv.read_bytes() == before_bytes
+
+        # P1-4: next_block > to_block + 1 OR oversized to_block >= last_block -> REJECT!
+        for bad_bf in (
+            {"addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3], "next_block": uc.V2_GENESIS_BLOCK + 15, "to_block": uc.V2_GENESIS_BLOCK + 9},
+            {"addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3], "next_block": uc.V2_GENESIS_BLOCK + 5, "to_block": uc.V2_GENESIS_BLOCK + 12},
+            {"addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3], "next_block": uc.V2_GENESIS_BLOCK + 8, "to_block": uc.V2_GENESIS_BLOCK + 5},
+        ):
+            cur_json.write_text(json.dumps({
+                "last_block": uc.V2_GENESIS_BLOCK + 10,
+                "csv_bytes": len(before_bytes),
+                "exchanges": [uc.CTF_EXCHANGE_V2],
+                "backfill": bad_bf,
+            }))
+            with pytest.raises(RuntimeError, match="invalid backfill bounds"):
+                asyncio.run(uc._run())
+
+        # P1-5: Lagging provider (start_block > safe_height) MUST truncate uncommitted tail before returning!
+        r_comm = f"2026-01-01 00:00:00,0xm,0,1000000,0xt,1001,2000000,0xh1,{uc.V2_GENESIS_BLOCK + 5},1\n"
+        r_uncomm = f"2026-01-01 00:00:01,0xm,0,8000000,0xt,1001,16000000,0xh2,{uc.V2_GENESIS_BLOCK + 10},2\n"
+        out_csv.write_text(hdr10 + r_comm + r_uncomm)
+        comm_bytes = len((hdr10 + r_comm).encode())
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "csv_bytes": comm_bytes,
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+
+        class LaggingHeightClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 25  # safe_height = +5 < start_block (+10)
+            async def stream(self, query, cfg):
+                raise AssertionError("stream should not run when start_block > safe_height")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", LaggingHeightClient)
+        asyncio.run(uc._run())
+        assert out_csv.stat().st_size == comm_bytes
+        assert len(out_csv.read_text().strip().splitlines()) == 2  # uncommitted amount=8 truncated!
+
+        # P2-1: Overlapping provider batches returning same (blockNumber, logIndex) twice -> commit ONCE!
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class OverlappingClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 40  # safe_height = +20
+            async def stream(self, query, cfg):
+                bn1 = uc.V2_GENESIS_BLOCK + 12
+                bn2 = uc.V2_GENESIS_BLOCK + 15
+                log1 = _make_log(side=0, token_id=777, maker_amt=18_000_000, taker_amt=36_000_000, block_number=bn1, log_index=4)
+                log2 = _make_log(side=0, token_id=777, maker_amt=9_000_000, taker_amt=18_000_000, block_number=bn2, log_index=5)
+                b1 = types.SimpleNamespace(
+                    next_block=bn1 + 1,
+                    data=types.SimpleNamespace(blocks=[types.SimpleNamespace(number=bn1, timestamp=1_780_000_100)], logs=[log1]),
+                )
+                # Batch 2 overlaps bn1/log1 AND adds bn2/log2!
+                b2 = types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 21,
+                    data=types.SimpleNamespace(
+                        blocks=[
+                            types.SimpleNamespace(number=bn1, timestamp=1_780_000_100),
+                            types.SimpleNamespace(number=bn2, timestamp=1_780_000_200),
+                        ],
+                        logs=[log1, log2],
+                    ),
+                )
+                return FakeReceiver([b1, b2])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", OverlappingClient)
+        asyncio.run(uc._run())
+        rows = [ln.split(",") for ln in out_csv.read_text().strip().splitlines()[1:]]
+        assert [(int(r[8]), int(r[9])) for r in rows] == [
+            (uc.V2_GENESIS_BLOCK + 5, 1),
+            (uc.V2_GENESIS_BLOCK + 12, 4),
+            (uc.V2_GENESIS_BLOCK + 15, 5),
+        ]
+
+

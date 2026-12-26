@@ -150,12 +150,19 @@ def _load_cursor_state() -> dict:
                 not _is_strict_int(bf_next)
                 or bf_next < V2_GENESIS_BLOCK
                 or not _is_strict_int(bf_to)
-                or bf_to < V2_GENESIS_BLOCK - 1
+                or bf_to < V2_GENESIS_BLOCK
                 or not isinstance(bf_addrs, list)
                 or not bf_addrs
                 or not all(isinstance(a, str) and a.strip() for a in bf_addrs)
             ):
                 raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill fields")
+            if last >= V2_GENESIS_BLOCK:
+                # Reject impossible catch-up bounds that would skip missing history or overlap main pass!
+                if last <= V2_GENESIS_BLOCK or bf_to >= last or bf_next > last or bf_next > bf_to + 1:
+                    raise RuntimeError(
+                        f"Malformed cursor file {CURSOR_FILE}: invalid backfill bounds "
+                        f"(next_block={bf_next}, to_block={bf_to}, last_block={last})"
+                    )
         if last >= V2_GENESIS_BLOCK:
             if cb is not None and cb == 0:
                 raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: csv_bytes=0 is below CSV header size")
@@ -290,6 +297,13 @@ def _validate_csv_boundary(
                     f"Malformed cursor / uncommitted tail in {path}: final row blockNumber={last_bn} >= "
                     f"cursor last_block={start_block}; refusing to adopt uncommitted rows and duplicate fills"
                 )
+            if legacy_no_offset and isinstance(backfill_plan, dict) and backfill_plan.get("from_block") is not None:
+                bf_from_chk = int(backfill_plan["from_block"])
+                if last_bn >= bf_from_chk:
+                    raise RuntimeError(
+                        f"Ambiguous offset-less recovery boundary in {path}: final row blockNumber={last_bn} >= "
+                        f"pending backfill from_block={bf_from_chk}; refusing to adopt potentially uncommitted catch-up fills"
+                    )
     if file_size > end_off and has_blk_col and start_block is not None:
         # Inspect EVERY line in the tail `[end_off, file_size)` before truncating!
         # Any complete row with `blockNumber < start_block` falls inside committed data (or is
@@ -479,14 +493,19 @@ def _pending_backfill_plan(state: dict) -> Optional[dict]:
         next_b = bf.get("next_block")
         to_b = bf.get("to_block")
         if isinstance(next_b, int) and next_b >= V2_GENESIS_BLOCK:
+            if (
+                not isinstance(to_b, int)
+                or to_b < V2_GENESIS_BLOCK
+                or to_b > expected_to
+                or next_b > start_block
+                or next_b > to_b + 1
+            ):
+                raise RuntimeError(
+                    f"Malformed cursor backfill bounds (next_block={next_b}, to_block={to_b}, last_block={start_block})"
+                )
             # Recover original boundary from last_block - 1 whenever an older lagging
             # checkpoint (e.g. 6ecf24e) persisted a clamped to_block < last_block - 1.
-            recovered_to = (
-                max(to_b, expected_to)
-                if isinstance(to_b, int) and to_b >= V2_GENESIS_BLOCK
-                else expected_to
-            )
-            return {"addresses": missing, "from_block": next_b, "to_block": recovered_to}
+            return {"addresses": missing, "from_block": next_b, "to_block": expected_to}
     return {
         "addresses": missing,
         "from_block": V2_GENESIS_BLOCK,
@@ -512,6 +531,7 @@ async def _stream_range(
     total = 0
     first_ts = last_ts = None
     last_next_block = from_block
+    seen_log_rows: dict[tuple[int, int], tuple] = {}
     prefix = f"{label} " if label else ""
     while True:
         res = await receiver.recv()
@@ -523,17 +543,33 @@ async def _stream_range(
 
         ts_by_block = {_as_int(b.number): _as_int(b.timestamp) for b in blocks}
 
+        emitted_in_batch = 0
         if logs:
-            decoded = [_decode_log(log, ts_by_block) for log in logs]
-            if not write_extra_cols:
-                decoded = [r[:8] for r in decoded]
-            writer.writerows(decoded)
-            out.flush()
-            os.fsync(out.fileno())
-            total += len(logs)
+            decoded_unique = []
+            for log in logs:
+                full_row = _decode_log(log, ts_by_block)
+                bn_l, li_l = int(full_row[8]), int(full_row[9])
+                if bn_l < from_block or bn_l > to_block:
+                    raise RuntimeError(
+                        f"Provider returned out-of-range fill ({bn_l}, {li_l}) outside requested [{from_block}, {to_block}]"
+                    )
+                dk = (bn_l, li_l)
+                prev_row = seen_log_rows.get(dk)
+                if prev_row is not None:
+                    if prev_row != full_row:
+                        raise RuntimeError(f"Conflicting duplicate provider fill for ({bn_l}, {li_l})")
+                    continue
+                seen_log_rows[dk] = full_row
+                decoded_unique.append(full_row if write_extra_cols else full_row[:8])
+            if decoded_unique:
+                writer.writerows(decoded_unique)
+                out.flush()
+                os.fsync(out.fileno())
+                emitted_in_batch = len(decoded_unique)
+                total += emitted_in_batch
 
-        # Never advance past requested to_block + 1 even if provider sends a larger next_block
-        last_next_block = min(int(res.next_block), to_block + 1)
+        # Never advance past requested to_block + 1 and never move backward on overlapping batches
+        last_next_block = max(last_next_block, min(int(res.next_block), to_block + 1))
         committed_bytes = os.fstat(out.fileno()).st_size
         on_commit(last_next_block, committed_bytes)
 
@@ -546,7 +582,7 @@ async def _stream_range(
             reached = "       —             "
         print(
             f"[{_now()}]   {prefix}reached {reached} UTC  block {last_next_block - 1:>10,}  "
-            f"events: {len(logs):>5}  total: {total:,}"
+            f"events: {emitted_in_batch:>5}  total: {total:,}"
         )
     return total, first_ts, last_ts, last_next_block
 
@@ -597,6 +633,13 @@ async def _run() -> None:
                 start_block=start_block,
                 backfill_plan=backfill_plan,
             )
+            # Reconcile any uncommitted interrupted tail IMMEDIATELY after boundary validation (BEFORE
+            # returning early on a lagging provider) so downstream `process_live()` never consumes
+            # uncommitted rows when `update_chain()` exits early.
+            if cur_sz > committed_bytes:
+                os.truncate(OUTPUT_FILE, committed_bytes)
+                print(f"[{_now()}] Discarded {cur_sz - committed_bytes:,} bytes from an interrupted batch")
+                cur_sz = committed_bytes
         elif has_cursor:
             # Legacy cursor without csv_bytes: verify exact schema, complete final row, and no uncommitted tail!
             _validate_csv_boundary(

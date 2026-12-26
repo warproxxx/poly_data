@@ -485,3 +485,68 @@ def test_codex_r8_rejects_truncation_when_output_rows_absent_and_orders_rows_pro
         plive.process_live()
     assert trades_csv.read_bytes() == before_bytes
 
+
+def test_codex_r9_p1_1_and_p1_2_destructive_truncation_logindex_corruption_and_legacy_same_tx_migration(tmp_path, monkeypatch):
+    """Codex R9 P1-1 & P1-2:
+    1) P1-1a: output_rows=0 + output_bytes=header_end with fill 3's marker MUST fail closed (never wipe all trades).
+    2) P1-1b: output_rows=1 + output_bytes=row1_end with fill 3's marker MUST fail closed (never lose 2 fills).
+    3) P1-1c: Single-field corruption changing logIndex from 7->6 while count=3 MUST fail closed (never duplicate fill 3).
+    4) P1-2: Legacy migration without process_cursor.json when 2 fills were processed and 2 more share the
+       same (timestamp, transactionHash, maker, taker) MUST resume at row 3 and keep all 4 fills."""
+    import json
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xsame,90000001,5\n"
+        "1780000000,0xm,0,2000000,0xt,1001,4000000,0xsame,90000001,6\n"
+        "1780000000,0xm,0,3000000,0xt,1001,6000000,0xsame,90000001,7\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    plive.process_live()
+    before_bytes = trades_csv.read_bytes()
+    orig_cur = json.loads(cursor_json.read_text())
+    lines = before_bytes.splitlines(keepends=True)
+    header_end = len(lines[0])
+    row1_end = len(lines[0]) + len(lines[1])
+
+    # P1-1a: orders_rows_processed=null, output_rows=0, output_bytes=header_end with fill 3 marker -> REJECT!
+    bad0 = dict(orig_cur, orders_rows_processed=None, output_rows=0, output_bytes=header_end)
+    cursor_json.write_text(json.dumps(bad0))
+    with pytest.raises(RuntimeError, match="output_rows=0 contradicts"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    # P1-1b: orders_rows_processed=null, output_rows=1, output_bytes=row1_end with fill 3 marker -> REJECT!
+    bad1 = dict(orig_cur, orders_rows_processed=None, output_rows=1, output_bytes=row1_end)
+    cursor_json.write_text(json.dumps(bad1))
+    with pytest.raises(RuntimeError, match="refusing to truncate or duplicate"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    # P1-1c: Single-field corruption logIndex 7 -> 6 with a 4th fill appended -> REJECT (never [1,2,3,3,4])!
+    with open(orders_csv, "a") as f:
+        f.write("1780000000,0xm,0,4000000,0xt,1001,8000000,0xsame,90000001,8\n")
+    bad_li = dict(orig_cur, logIndex=6)
+    cursor_json.write_text(json.dumps(bad_li))
+    with pytest.raises(RuntimeError, match="refusing to truncate or duplicate"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    # P1-2: Legacy migration without process_cursor.json (2 fills in trades.csv + 2 more identical-tx fills in orderFilled.csv)
+    cursor_json.unlink()
+    trades_csv.write_bytes(lines[0] + lines[1] + lines[2])  # exact first 2 fills
+    plive.process_live()
+    out = pl.read_csv(trades_csv)
+    assert out["usd_amount"].to_list() == pytest.approx([1.0, 2.0, 3.0, 4.0])
+
+
