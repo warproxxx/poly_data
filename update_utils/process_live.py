@@ -202,6 +202,23 @@ def _is_strict_int(val) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _validate_trades_csv_boundary(path: str, offset: int) -> None:
+    """Verify `offset` is >= CSV header length and aligns to a newline row boundary before truncation."""
+    with open(path, "rb") as fh:
+        header = fh.readline()
+        if not header or not header.endswith(b"\n"):
+            raise RuntimeError(f"Malformed CSV header in {path}; refusing to truncate")
+        if offset < len(header):
+            raise RuntimeError(
+                f"Malformed process cursor output_bytes ({offset}) is below CSV header length ({len(header)}) in {path}"
+            )
+        fh.seek(offset - 1)
+        if fh.read(1) != b"\n":
+            raise RuntimeError(
+                f"Malformed process cursor output_bytes ({offset}) does not align to a row boundary in {path}"
+            )
+
+
 def _last_processed_marker():
     if os.path.exists(PROCESS_CURSOR_FILE):
         try:
@@ -242,11 +259,35 @@ def _last_processed_marker():
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid transactionHash={tx!r}"
             )
 
-        is_initial_empty = (out_bytes == 0 and rows_proc == 0)
         has_resume_marker = (blk is not None and lidx is not None) or bool(tx)
+        is_initial_empty = (out_bytes == 0 and rows_proc == 0 and not has_resume_marker)
         if not is_initial_empty and not has_resume_marker:
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: missing resume marker"
+            )
+        if has_resume_marker:
+            if out_bytes == 0:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes=0 contradicts committed resume marker"
+                )
+            if rows_proc is not None and rows_proc == 0:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: orders_rows_processed=0 contradicts resume marker"
+                )
+            if blk is None:
+                if saved.get("timestamp") is None:
+                    raise RuntimeError(
+                        f"Malformed process cursor {PROCESS_CURSOR_FILE}: legacy marker missing timestamp"
+                    )
+                for k_addr in ("maker", "taker"):
+                    v_addr = saved.get(k_addr)
+                    if not isinstance(v_addr, str) or not v_addr.strip():
+                        raise RuntimeError(
+                            f"Malformed process cursor {PROCESS_CURSOR_FILE}: legacy marker missing {k_addr}"
+                        )
+        elif rows_proc is not None and rows_proc > 0 and out_bytes == 0:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes=0 contradicts orders_rows_processed={rows_proc}"
             )
         if saved.get("timestamp") is not None:
             try:
@@ -256,7 +297,7 @@ def _last_processed_marker():
                     f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid timestamp"
                 ) from exc
 
-        # Validate & reconcile output_bytes strictly AFTER validating the entire marker!
+        # Validate & reconcile output_bytes strictly AFTER validating the entire marker and CSV row boundary!
         if out_bytes is not None:
             if not os.path.exists(TRADES_CSV):
                 if out_bytes > 0:
@@ -265,14 +306,16 @@ def _last_processed_marker():
                     )
             else:
                 cur_size = os.path.getsize(TRADES_CSV)
-                if cur_size > out_bytes:
-                    os.truncate(TRADES_CSV, out_bytes)
-                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
-                elif cur_size < out_bytes:
+                if cur_size < out_bytes:
                     raise RuntimeError(
                         f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
                         f"({out_bytes:,} bytes); refusing to resume over truncated output"
                     )
+                if out_bytes > 0:
+                    _validate_trades_csv_boundary(TRADES_CSV, out_bytes)
+                if cur_size > out_bytes:
+                    os.truncate(TRADES_CSV, out_bytes)
+                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
             if is_initial_empty:
                 return None
 

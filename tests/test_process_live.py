@@ -352,3 +352,22 @@ def test_rejects_boolean_output_bytes_and_empty_or_incomplete_cursor_without_tru
         with pytest.raises(RuntimeError, match="Malformed process cursor"):
             plive.process_live()
         assert trades_csv.read_bytes() == before_bytes
+
+    # 3. Codex R5 P1: processed rows/marker with output_bytes=0 OR mid-line/sub-header offset MUST NOT erase trades!
+    bad_zero = dict(orig_cur, output_bytes=0, orders_rows_processed=2)
+    cursor_json.write_text(json.dumps(bad_zero))
+    with pytest.raises(RuntimeError, match="output_bytes=0 contradicts"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    bad_sub_hdr = dict(orig_cur, output_bytes=5)
+    cursor_json.write_text(json.dumps(bad_sub_hdr))
+    with pytest.raises(RuntimeError, match="below CSV header length"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    bad_mid_row = dict(orig_cur, output_bytes=len(before_bytes) - 3)
+    cursor_json.write_text(json.dumps(bad_mid_row))
+    with pytest.raises(RuntimeError, match="row boundary"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes

@@ -148,27 +148,55 @@ def _load_cursor_state() -> dict:
             bf_addrs = bf.get("addresses")
             if (
                 not _is_strict_int(bf_next)
-                or bf_next < 0
+                or bf_next < V2_GENESIS_BLOCK
                 or not _is_strict_int(bf_to)
-                or bf_to < 0
+                or bf_to < V2_GENESIS_BLOCK - 1
                 or not isinstance(bf_addrs, list)
                 or not bf_addrs
                 or not all(isinstance(a, str) and a.strip() for a in bf_addrs)
             ):
                 raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: invalid backfill fields")
         if last >= V2_GENESIS_BLOCK:
+            if cb is not None and cb == 0:
+                raise RuntimeError(f"Malformed cursor file {CURSOR_FILE}: csv_bytes=0 is below CSV header size")
             return {
                 "last_block": last,
                 "csv_bytes": cb,
                 "exchanges": covered,
                 "backfill": bf,
+                "below_genesis_cursor": False,
             }
+        return {
+            "last_block": V2_GENESIS_BLOCK,
+            "csv_bytes": None,
+            "exchanges": list(EXCHANGE_CONTRACTS),
+            "backfill": None,
+            "below_genesis_cursor": True,
+        }
     return {
         "last_block": V2_GENESIS_BLOCK,
         "csv_bytes": None,
         "exchanges": list(EXCHANGE_CONTRACTS),
         "backfill": None,
+        "below_genesis_cursor": False,
     }
+
+
+def _validate_csv_boundary(path: str, offset: int) -> None:
+    """Verify `offset` is >= CSV header length and aligns cleanly to a newline row boundary before truncation."""
+    with open(path, "rb") as fh:
+        header = fh.readline()
+        if not header or not header.endswith(b"\n"):
+            raise RuntimeError(f"Malformed CSV header in {path}; refusing to truncate")
+        if offset < len(header):
+            raise RuntimeError(
+                f"Malformed cursor csv_bytes ({offset}) is below CSV header length ({len(header)}) in {path}"
+            )
+        fh.seek(offset - 1)
+        if fh.read(1) != b"\n":
+            raise RuntimeError(
+                f"Malformed cursor csv_bytes ({offset}) does not align to a row boundary in {path}"
+            )
 
 
 def _load_cursor():
@@ -402,6 +430,37 @@ async def _run() -> None:
             "product access at https://envio.dev/app/api-tokens and add it to "
             ".env as HYPERSYNC_API."
         )
+    # Validate cursor & local CSV state BEFORE contacting HyperSync so malformed cursors fail offline!
+    state = _load_cursor_state()
+    start_block = state["last_block"]
+    committed_bytes = state["csv_bytes"]
+    covered = list(state["exchanges"])
+    backfill_plan = _pending_backfill_plan(state)
+    if state.get("below_genesis_cursor") and os.path.isfile(OUTPUT_FILE) and os.path.getsize(OUTPUT_FILE) > 0:
+        raise RuntimeError(
+            f"Malformed cursor file {CURSOR_FILE}: last_block is below V2_GENESIS_BLOCK while "
+            f"{OUTPUT_FILE} already contains data; refusing to restart from genesis and duplicate fills"
+        )
+    if os.path.isfile(OUTPUT_FILE):
+        cur_sz = os.path.getsize(OUTPUT_FILE)
+        if committed_bytes is not None:
+            if cur_sz < committed_bytes:
+                raise RuntimeError(
+                    f"{OUTPUT_FILE} ({cur_sz:,} bytes) is shorter than committed cursor "
+                    f"({committed_bytes:,} bytes); refusing to append over truncated output"
+                )
+            _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
+        elif not os.path.isfile(CURSOR_FILE) and cur_sz > 0:
+            raise RuntimeError(
+                f"{OUTPUT_FILE} already exists ({cur_sz:,} bytes) without {CURSOR_FILE}; "
+                "refusing to restart from genesis and duplicate fills"
+            )
+    elif os.path.isfile(CURSOR_FILE) and committed_bytes is not None and committed_bytes > 0:
+        raise RuntimeError(
+            f"{OUTPUT_FILE} is missing while cursor expects {committed_bytes:,} committed bytes; "
+            "refusing to write a truncated output CSV"
+        )
+
     client = hypersync.HypersyncClient(ClientConfig(url=url, bearer_token=token))
 
     print(f"[{_now()}] HyperSync: {url} (with token)")
@@ -409,11 +468,6 @@ async def _run() -> None:
 
     height = await client.get_height()
     safe_height = height - CONFIRMATIONS
-    state = _load_cursor_state()
-    start_block = state["last_block"]
-    committed_bytes = state["csv_bytes"]
-    covered = list(state["exchanges"])
-    backfill_plan = _pending_backfill_plan(state)
 
     print(f"[{_now()}] Archive height: {height:,}  (safe: {safe_height:,} after {CONFIRMATIONS} confs)")
     print(f"[{_now()}] Resuming from block {start_block:,}")
@@ -443,15 +497,16 @@ async def _run() -> None:
         size = os.path.getsize(OUTPUT_FILE)
         if committed_bytes is not None:
             # Drop any rows written past the last committed batch (interrupted run),
-            # so resuming from start_block can't duplicate them. Reject short CSVs.
-            if size > committed_bytes:
-                os.truncate(OUTPUT_FILE, committed_bytes)
-                print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
-            elif size < committed_bytes:
+            # so resuming from start_block can't duplicate them. Reject short or misaligned CSVs.
+            if size < committed_bytes:
                 raise RuntimeError(
                     f"{OUTPUT_FILE} ({size:,} bytes) is shorter than committed cursor "
                     f"({committed_bytes:,} bytes); refusing to append over truncated output"
                 )
+            _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
+            if size > committed_bytes:
+                os.truncate(OUTPUT_FILE, committed_bytes)
+                print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
         elif os.path.isfile(CURSOR_FILE):
             # Migrate legacy cursor without csv_bytes before appending new batches.
             _save_cursor(start_block, size, exchanges=covered, backfill=state.get("backfill"))

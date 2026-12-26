@@ -543,8 +543,8 @@ class TestRunUpgradeCatchup:
             asyncio.run(uc._run())
 
     def test_rejects_empty_dict_and_boolean_offsets_without_duplicating(self, tmp_path, monkeypatch):
-        """Codex R4 P1: {} must NOT be accepted as a legacy cursor (which previously duplicated the first fill),
-        and boolean last_block / csv_bytes / backfill fields must raise RuntimeError before migration or truncation."""
+        """Codex R4 P1 & R5 P1/P2: {} must NOT be accepted, boolean/zero/mid-row csv_bytes and
+        below-genesis cursor with existing CSV must fail offline BEFORE HyperSync or truncation."""
         import asyncio
         cur_json = tmp_path / "cursor_state.json"
         out_csv = tmp_path / "orderFilled.csv"
@@ -555,17 +555,28 @@ class TestRunUpgradeCatchup:
         monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
         monkeypatch.setenv("HYPERSYNC_API", "test-token")
 
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called before cursor & CSV validation")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+
         for bad in (
             {},
             {"last_block": False},
             {"last_block": True},
+            {"last_block": 1},  # below-genesis while orderFilled.csv already has fill 1!
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": 0},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": 5},  # inside header!
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": len(before_bytes) - 3},  # mid-row!
             {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": False},
             {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": True},
             {"last_block": uc.V2_GENESIS_BLOCK + 10, "csv_bytes": -1},
             {"last_block": uc.V2_GENESIS_BLOCK + 10, "exchanges": []},
             {"last_block": uc.V2_GENESIS_BLOCK + 10, "backfill": {"addresses": [uc.EXCHANGE_V3], "next_block": False, "to_block": 100}},
+            {"last_block": uc.V2_GENESIS_BLOCK + 10, "backfill": {"addresses": [uc.EXCHANGE_V3], "next_block": 1, "to_block": 100}},
         ):
             cur_json.write_text(json.dumps(bad))
-            with pytest.raises(RuntimeError, match="Malformed cursor file"):
+            with pytest.raises(RuntimeError, match="Malformed cursor"):
                 asyncio.run(uc._run())
             assert out_csv.read_bytes() == before_bytes
