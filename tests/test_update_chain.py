@@ -580,3 +580,69 @@ class TestRunUpgradeCatchup:
             with pytest.raises(RuntimeError, match="Malformed cursor"):
                 asyncio.run(uc._run())
             assert out_csv.read_bytes() == before_bytes
+
+    def test_codex_r6_rejects_legacy_missing_or_torn_csv_and_initializes_zero_byte_fresh_csv(self, tmp_path, monkeypatch):
+        """Codex R6 P1:
+        1) Legacy cursor without csv_bytes + missing CSV MUST fail offline (never resume at genesis+50).
+        2) Legacy cursor without csv_bytes + torn final row MUST fail offline (never create 18-col row).
+        3) Fresh zero-byte orderFilled.csv without cursor MUST initialize its CSV header cleanly."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called on missing/torn legacy CSV")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+
+        # 1. Legacy cursor without csv_bytes + missing orderFilled.csv -> fail closed offline!
+        cur_json.write_text(json.dumps({"last_block": uc.V2_GENESIS_BLOCK + 50, "exchanges": list(uc.EXCHANGE_CONTRACTS)}))
+        with pytest.raises(RuntimeError, match="missing or empty"):
+            asyncio.run(uc._run())
+        assert not out_csv.exists()
+
+        # 2. Legacy cursor without csv_bytes + torn final row (missing newline AND truncated column count) -> fail closed!
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n2026-01-01 00:00:00,0xm,0,1,0xt")
+        with pytest.raises(RuntimeError, match="row boundary"):
+            asyncio.run(uc._run())
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n2026-01-01 00:00:00,0xm,0,1,0xt\n")
+        with pytest.raises(RuntimeError, match="torn final row"):
+            asyncio.run(uc._run())
+
+        # 3. Fresh zero-byte orderFilled.csv with NO cursor -> initializes header and writes clean 10-col row!
+        cur_json.unlink()
+        out_csv.write_bytes(b"")
+
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class FreshClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 30
+            async def stream(self, query, cfg):
+                bn = uc.V2_GENESIS_BLOCK + 5
+                log = _make_log(side=0, token_id=777, maker_amt=1_000_000, taker_amt=2_000_000, block_number=bn, log_index=1)
+                return FakeReceiver([types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 11,
+                    data=types.SimpleNamespace(
+                        blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_000_000)],
+                        logs=[log],
+                    ),
+                )])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", FreshClient)
+        asyncio.run(uc._run())
+        rows = [ln.split(",") for ln in out_csv.read_text().strip().splitlines()]
+        assert rows[0] == uc.COLUMNS
+        assert len(rows) == 2
+        assert len(rows[1]) == len(uc.COLUMNS)

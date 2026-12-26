@@ -182,21 +182,65 @@ def _load_cursor_state() -> dict:
     }
 
 
-def _validate_csv_boundary(path: str, offset: int) -> None:
-    """Verify `offset` is >= CSV header length and aligns cleanly to a newline row boundary before truncation."""
+def _read_last_line_before(path: str, offset: int) -> str:
+    """Read the last non-empty CSV line ending strictly at byte `offset`."""
+    with open(path, "rb") as fh:
+        pos = offset - 1
+        while pos > 0:
+            fh.seek(pos - 1)
+            if fh.read(1) in (b"\r", b"\n"):
+                pos -= 1
+            else:
+                break
+        if pos <= 0:
+            return ""
+        end = pos
+        buf = b""
+        while pos > 0:
+            step = min(4096, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step)
+            buf = chunk + buf
+            nl = buf.rfind(b"\n")
+            if nl != -1:
+                return buf[nl + 1:len(buf) - (len(buf) - (end - pos))].decode("utf-8", errors="replace")
+        return buf[:end].decode("utf-8", errors="replace")
+
+
+def _validate_csv_boundary(path: str, offset: Optional[int] = None) -> list[str]:
+    """Verify CSV header, newline row boundary, and final row column count at `offset` (or EOF) BEFORE appending/truncating."""
+    file_size = os.path.getsize(path)
+    end_off = file_size if offset is None else offset
     with open(path, "rb") as fh:
         header = fh.readline()
         if not header or not header.endswith(b"\n"):
-            raise RuntimeError(f"Malformed CSV header in {path}; refusing to truncate")
-        if offset < len(header):
+            raise RuntimeError(f"Malformed CSV header in {path}; refusing to resume or truncate")
+        hdr_cols = next(csv.reader([header.decode("utf-8", errors="replace")]), [])
+        if len(hdr_cols) < 8 or hdr_cols[:8] != COLUMNS[:8]:
             raise RuntimeError(
-                f"Malformed cursor csv_bytes ({offset}) is below CSV header length ({len(header)}) in {path}"
+                f"Malformed CSV header in {path}: unexpected columns {hdr_cols!r}"
             )
-        fh.seek(offset - 1)
+        if end_off < len(header):
+            raise RuntimeError(
+                f"Malformed cursor csv_bytes ({end_off}) is below CSV header length ({len(header)}) in {path}"
+            )
+        fh.seek(end_off - 1)
         if fh.read(1) != b"\n":
             raise RuntimeError(
-                f"Malformed cursor csv_bytes ({offset}) does not align to a row boundary in {path}"
+                f"Malformed cursor csv_bytes ({end_off}) does not align to a row boundary in {path}"
             )
+    if end_off > len(header):
+        last_line = _read_last_line_before(path, end_off).strip()
+        if not last_line:
+            raise RuntimeError(f"Malformed CSV in {path}: empty trailing row before byte {end_off}")
+        row = next(csv.reader([last_line]), [])
+        if len(row) != len(hdr_cols):
+            raise RuntimeError(
+                f"Malformed CSV in {path}: torn final row before byte {end_off} "
+                f"(expected {len(hdr_cols)} columns, got {len(row)})"
+            )
+    return hdr_cols
 
 
 def _load_cursor():
@@ -436,13 +480,21 @@ async def _run() -> None:
     committed_bytes = state["csv_bytes"]
     covered = list(state["exchanges"])
     backfill_plan = _pending_backfill_plan(state)
-    if state.get("below_genesis_cursor") and os.path.isfile(OUTPUT_FILE) and os.path.getsize(OUTPUT_FILE) > 0:
+    has_cursor = os.path.isfile(CURSOR_FILE)
+    has_csv = os.path.isfile(OUTPUT_FILE)
+    cur_sz = os.path.getsize(OUTPUT_FILE) if has_csv else 0
+    if state.get("below_genesis_cursor") and has_csv and cur_sz > 0:
         raise RuntimeError(
             f"Malformed cursor file {CURSOR_FILE}: last_block is below V2_GENESIS_BLOCK while "
             f"{OUTPUT_FILE} already contains data; refusing to restart from genesis and duplicate fills"
         )
-    if os.path.isfile(OUTPUT_FILE):
-        cur_sz = os.path.getsize(OUTPUT_FILE)
+    if has_cursor and not state.get("below_genesis_cursor"):
+        if not has_csv or cur_sz == 0:
+            raise RuntimeError(
+                f"{OUTPUT_FILE} is missing or empty while {CURSOR_FILE} has committed checkpoint "
+                f"(last_block={start_block}, csv_bytes={committed_bytes}); refusing to skip prior fills"
+            )
+    if has_csv and cur_sz > 0:
         if committed_bytes is not None:
             if cur_sz < committed_bytes:
                 raise RuntimeError(
@@ -450,16 +502,14 @@ async def _run() -> None:
                     f"({committed_bytes:,} bytes); refusing to append over truncated output"
                 )
             _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
-        elif not os.path.isfile(CURSOR_FILE) and cur_sz > 0:
+        elif has_cursor:
+            # Legacy cursor without csv_bytes: verify existing CSV ends cleanly on a complete row!
+            _validate_csv_boundary(OUTPUT_FILE, cur_sz)
+        else:
             raise RuntimeError(
                 f"{OUTPUT_FILE} already exists ({cur_sz:,} bytes) without {CURSOR_FILE}; "
                 "refusing to restart from genesis and duplicate fills"
             )
-    elif os.path.isfile(CURSOR_FILE) and committed_bytes is not None and committed_bytes > 0:
-        raise RuntimeError(
-            f"{OUTPUT_FILE} is missing while cursor expects {committed_bytes:,} committed bytes; "
-            "refusing to write a truncated output CSV"
-        )
 
     client = hypersync.HypersyncClient(ClientConfig(url=url, bearer_token=token))
 
@@ -476,13 +526,13 @@ async def _run() -> None:
         print(f"[{_now()}] Already up to date.")
         return
 
-    new_file = not os.path.isfile(OUTPUT_FILE)
+    new_file = (not os.path.isfile(OUTPUT_FILE)) or (os.path.getsize(OUTPUT_FILE) == 0)
     write_extra_cols = True
     if new_file:
-        if os.path.isfile(CURSOR_FILE) and committed_bytes is not None and committed_bytes > 0:
+        if os.path.isfile(CURSOR_FILE) and not state.get("below_genesis_cursor"):
             raise RuntimeError(
-                f"{OUTPUT_FILE} is missing while cursor expects {committed_bytes:,} committed bytes; "
-                "refusing to write a truncated output CSV"
+                f"{OUTPUT_FILE} is missing or empty while {CURSOR_FILE} has committed checkpoint "
+                f"(last_block={start_block}, csv_bytes={committed_bytes}); refusing to skip prior fills"
             )
         with open(OUTPUT_FILE, "w", newline="") as f:
             csv.writer(f).writerow(COLUMNS)
@@ -503,26 +553,22 @@ async def _run() -> None:
                     f"{OUTPUT_FILE} ({size:,} bytes) is shorter than committed cursor "
                     f"({committed_bytes:,} bytes); refusing to append over truncated output"
                 )
-            _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
+            hdr = _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
             if size > committed_bytes:
                 os.truncate(OUTPUT_FILE, committed_bytes)
                 print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
         elif os.path.isfile(CURSOR_FILE):
-            # Migrate legacy cursor without csv_bytes before appending new batches.
+            # Migrate legacy cursor without csv_bytes ONLY after verifying complete trailing row!
+            hdr = _validate_csv_boundary(OUTPUT_FILE, size)
             _save_cursor(start_block, size, exchanges=covered, backfill=state.get("backfill"))
             committed_bytes = size
-        elif size > 0:
+        else:
             raise RuntimeError(
                 f"{OUTPUT_FILE} already exists ({size:,} bytes) without {CURSOR_FILE}; "
                 "refusing to restart from genesis and duplicate fills"
             )
         # Preserve legacy 8-column header alignment when appending to an existing pre-v2 CSV
-        try:
-            with open(OUTPUT_FILE, "r", newline="") as hf:
-                hdr = next(csv.reader(hf), [])
-            write_extra_cols = ("blockNumber" in hdr and "logIndex" in hdr)
-        except Exception:
-            write_extra_cols = True
+        write_extra_cols = ("blockNumber" in hdr and "logIndex" in hdr)
 
     total = 0
     first_ts = last_ts = None

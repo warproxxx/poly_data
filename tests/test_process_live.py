@@ -371,3 +371,34 @@ def test_rejects_boolean_output_bytes_and_empty_or_incomplete_cursor_without_tru
     with pytest.raises(RuntimeError, match="row boundary"):
         plive.process_live()
     assert trades_csv.read_bytes() == before_bytes
+
+    # 4. Codex R6 P1: setting output_bytes to header newline or row 1 newline, or dropping
+    #    timestamp/transactionHash MUST fail closed BEFORE truncating trades.csv!
+    lines = before_bytes.splitlines(keepends=True)
+    header_end = len(lines[0])
+    row1_end = len(lines[0]) + len(lines[1])
+
+    cursor_json.write_text(json.dumps(dict(orig_cur, output_bytes=header_end)))
+    with pytest.raises(RuntimeError, match="points to CSV header"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    cursor_json.write_text(json.dumps(dict(orig_cur, output_bytes=row1_end)))
+    with pytest.raises(RuntimeError, match="refusing to truncate"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    # Missing timestamp or transactionHash on a (blockNumber, logIndex) cursor MUST NOT KeyError after truncate!
+    missing_ts = dict(orig_cur)
+    missing_ts.pop("timestamp", None)
+    cursor_json.write_text(json.dumps(missing_ts))
+    with pytest.raises(RuntimeError, match="missing timestamp"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes
+
+    missing_tx = dict(orig_cur)
+    missing_tx.pop("transactionHash", None)
+    cursor_json.write_text(json.dumps(missing_tx))
+    with pytest.raises(RuntimeError, match="missing transactionHash"):
+        plive.process_live()
+    assert trades_csv.read_bytes() == before_bytes

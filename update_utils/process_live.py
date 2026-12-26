@@ -9,6 +9,7 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
+import csv
 import json
 import os
 import sys
@@ -202,12 +203,58 @@ def _is_strict_int(val) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def _validate_trades_csv_boundary(path: str, offset: int) -> None:
-    """Verify `offset` is >= CSV header length and aligns to a newline row boundary before truncation."""
+def _read_last_line_before(path: str, offset: int) -> str:
+    """Read the last non-empty CSV line ending strictly at byte `offset` (which must end with b'\\n')."""
+    with open(path, "rb") as fh:
+        pos = offset - 1
+        while pos > 0:
+            fh.seek(pos - 1)
+            if fh.read(1) in (b"\r", b"\n"):
+                pos -= 1
+            else:
+                break
+        if pos <= 0:
+            return ""
+        end = pos
+        buf = b""
+        while pos > 0:
+            step = min(4096, pos)
+            pos -= step
+            fh.seek(pos)
+            chunk = fh.read(step)
+            buf = chunk + buf
+            nl = buf.rfind(b"\n")
+            if nl != -1:
+                return buf[nl + 1:len(buf) - (len(buf) - (end - pos))].decode("utf-8", errors="replace")
+        return buf[:end].decode("utf-8", errors="replace")
+
+
+def _count_csv_data_rows(path: str, header_len: int, offset: int) -> int:
+    """Count newline-terminated CSV data rows in `[header_len, offset)` using O(1) memory."""
+    if offset <= header_len:
+        return 0
+    count = 0
+    remaining = offset - header_len
+    with open(path, "rb") as fh:
+        fh.seek(header_len)
+        while remaining > 0:
+            chunk = fh.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            count += chunk.count(b"\n")
+            remaining -= len(chunk)
+    return count
+
+
+def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
+    """Verify header, newline row boundary, last committed row identity, and row count at `offset` BEFORE truncation."""
     with open(path, "rb") as fh:
         header = fh.readline()
         if not header or not header.endswith(b"\n"):
             raise RuntimeError(f"Malformed CSV header in {path}; refusing to truncate")
+        hdr_cols = next(csv.reader([header.decode("utf-8", errors="replace")]), [])
+        if "timestamp" not in hdr_cols or "transactionHash" not in hdr_cols:
+            raise RuntimeError(f"Malformed CSV header in {path}: missing required columns")
         if offset < len(header):
             raise RuntimeError(
                 f"Malformed process cursor output_bytes ({offset}) is below CSV header length ({len(header)}) in {path}"
@@ -216,6 +263,57 @@ def _validate_trades_csv_boundary(path: str, offset: int) -> None:
         if fh.read(1) != b"\n":
             raise RuntimeError(
                 f"Malformed process cursor output_bytes ({offset}) does not align to a row boundary in {path}"
+            )
+
+    expected_rows = saved.get("output_rows")
+    if offset == len(header):
+        if expected_rows == 0:
+            return
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_bytes ({offset}) points to CSV header "
+            "with zero committed trades; refusing to erase trades"
+        )
+
+    last_line = _read_last_line_before(path, offset).strip()
+    if not last_line:
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix ending at {offset} has empty trailing row"
+        )
+    row = next(csv.reader([last_line]), [])
+    if len(row) != len(hdr_cols):
+        raise RuntimeError(
+            f"Malformed trades CSV row at byte {offset} in {path}: expected {len(hdr_cols)} columns, got {len(row)}"
+        )
+
+    expected_tx = saved.get("last_trade_tx_hash") or saved.get("transactionHash")
+    row_tx = row[hdr_cols.index("transactionHash")]
+    if expected_tx and row_tx != expected_tx:
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} ends at "
+            f"transactionHash={row_tx!r}, expected {expected_tx!r}; refusing to truncate"
+        )
+
+    expected_ts = saved.get("last_trade_timestamp") or saved.get("timestamp")
+    if expected_ts is not None:
+        try:
+            row_ts = pd.to_datetime(row[hdr_cols.index("timestamp")])
+            exp_ts_dt = pd.to_datetime(expected_ts)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Malformed trades CSV timestamp at byte {offset} in {path}"
+            ) from exc
+        if row_ts != exp_ts_dt:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} ends at "
+                f"timestamp={row_ts}, expected {exp_ts_dt}; refusing to truncate"
+            )
+
+    if _is_strict_int(expected_rows):
+        actual_rows = _count_csv_data_rows(path, len(header), offset)
+        if actual_rows != expected_rows:
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} has "
+                f"{actual_rows} rows, expected output_rows={expected_rows}; refusing to truncate"
             )
 
 
@@ -239,6 +337,11 @@ def _last_processed_marker():
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid orders_rows_processed={rows_proc!r}"
             )
+        out_rows = saved.get("output_rows")
+        if out_rows is not None and (not _is_strict_int(out_rows) or out_rows < 0):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid output_rows={out_rows!r}"
+            )
         blk = saved.get("blockNumber")
         lidx = saved.get("logIndex")
         if blk is not None and (not _is_strict_int(blk) or blk < 0):
@@ -258,6 +361,11 @@ def _last_processed_marker():
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid transactionHash={tx!r}"
             )
+        last_trade_tx = saved.get("last_trade_tx_hash")
+        if last_trade_tx is not None and (not isinstance(last_trade_tx, str) or not last_trade_tx.strip()):
+            raise RuntimeError(
+                f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid last_trade_tx_hash={last_trade_tx!r}"
+            )
 
         has_resume_marker = (blk is not None and lidx is not None) or bool(tx)
         is_initial_empty = (out_bytes == 0 and rows_proc == 0 and not has_resume_marker)
@@ -274,11 +382,15 @@ def _last_processed_marker():
                 raise RuntimeError(
                     f"Malformed process cursor {PROCESS_CURSOR_FILE}: orders_rows_processed=0 contradicts resume marker"
                 )
+            if saved.get("timestamp") is None:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: resume marker missing timestamp"
+                )
+            if not isinstance(tx, str) or not tx.strip():
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: resume marker missing transactionHash"
+                )
             if blk is None:
-                if saved.get("timestamp") is None:
-                    raise RuntimeError(
-                        f"Malformed process cursor {PROCESS_CURSOR_FILE}: legacy marker missing timestamp"
-                    )
                 for k_addr in ("maker", "taker"):
                     v_addr = saved.get(k_addr)
                     if not isinstance(v_addr, str) or not v_addr.strip():
@@ -296,8 +408,15 @@ def _last_processed_marker():
                 raise RuntimeError(
                     f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid timestamp"
                 ) from exc
+        if saved.get("last_trade_timestamp") is not None:
+            try:
+                saved["last_trade_timestamp"] = pd.to_datetime(saved["last_trade_timestamp"])
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Malformed process cursor {PROCESS_CURSOR_FILE}: invalid last_trade_timestamp"
+                ) from exc
 
-        # Validate & reconcile output_bytes strictly AFTER validating the entire marker and CSV row boundary!
+        # Validate & reconcile output_bytes strictly AFTER validating the entire marker AND committed CSV prefix!
         if out_bytes is not None:
             if not os.path.exists(TRADES_CSV):
                 if out_bytes > 0:
@@ -312,7 +431,7 @@ def _last_processed_marker():
                         f"({out_bytes:,} bytes); refusing to resume over truncated output"
                     )
                 if out_bytes > 0:
-                    _validate_trades_csv_boundary(TRADES_CSV, out_bytes)
+                    _validate_trades_csv_prefix(TRADES_CSV, out_bytes, saved)
                 if cur_size > out_bytes:
                     os.truncate(TRADES_CSV, out_bytes)
                     print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
@@ -323,6 +442,8 @@ def _last_processed_marker():
             raise RuntimeError(
                 f"{TRADES_CSV} is missing while process cursor {PROCESS_CURSOR_FILE} has committed marker"
             )
+        if out_bytes is None:
+            _validate_trades_csv_prefix(TRADES_CSV, os.path.getsize(TRADES_CSV), saved)
         return saved
     if not os.path.exists(TRADES_CSV):
         return None
@@ -455,9 +576,16 @@ def process_live() -> None:
             migrated = dict(last)
             if migrated.get("timestamp") is not None:
                 migrated["timestamp"] = str(migrated["timestamp"])
+            if migrated.get("last_trade_timestamp") is not None:
+                migrated["last_trade_timestamp"] = str(migrated["last_trade_timestamp"])
             migrated["output_bytes"] = os.path.getsize(TRADES_CSV)
+            if not _is_strict_int(migrated.get("output_rows")):
+                with open(TRADES_CSV, "rb") as _hf:
+                    _hdr_len = len(_hf.readline())
+                migrated["output_rows"] = _count_csv_data_rows(TRADES_CSV, _hdr_len, migrated["output_bytes"])
             _save_process_cursor(migrated)
             last["output_bytes"] = migrated["output_bytes"]
+            last["output_rows"] = migrated["output_rows"]
     else:
         print("⚠ No existing trades.csv — processing from beginning")
 
@@ -490,6 +618,21 @@ def process_live() -> None:
     total_written = 0
     first_write = (not os.path.isfile(TRADES_CSV)) or (os.path.getsize(TRADES_CSV) == 0)
     rows_seen = 0
+    committed_output_rows = 0
+    last_trade_tx_hash = None
+    last_trade_timestamp = None
+    if last is not None:
+        if _is_strict_int(last.get("output_rows")):
+            committed_output_rows = int(last["output_rows"])
+        elif os.path.isfile(TRADES_CSV) and os.path.getsize(TRADES_CSV) > 0:
+            with open(TRADES_CSV, "rb") as _hf:
+                _hdr_len = len(_hf.readline())
+            committed_output_rows = _count_csv_data_rows(TRADES_CSV, _hdr_len, os.path.getsize(TRADES_CSV))
+        last_trade_tx_hash = last.get("last_trade_tx_hash") or last.get("transactionHash")
+        if last.get("last_trade_timestamp") is not None:
+            last_trade_timestamp = str(last["last_trade_timestamp"])
+        elif last.get("timestamp") is not None:
+            last_trade_timestamp = str(last["timestamp"])
 
     while True:
         chunk = _accumulate(reader, target_per_chunk)
@@ -552,6 +695,10 @@ def process_live() -> None:
         committed_bytes = _write_chunk(trades_chunk, first_write=first_write)
         first_write = False
         total_written += len(trades_chunk)
+        committed_output_rows += len(trades_chunk)
+        if len(trades_chunk) > 0:
+            last_trade_tx_hash = str(trades_chunk["transactionHash"][-1])
+            last_trade_timestamp = str(trades_chunk["timestamp"][-1])
         cursor_payload = {
             "timestamp": str(last_src["timestamp"]),
             "transactionHash": str(last_src["transactionHash"]),
@@ -559,7 +706,12 @@ def process_live() -> None:
             "taker": str(last_src["taker"]),
             "orders_rows_processed": rows_seen,
             "output_bytes": committed_bytes,
+            "output_rows": committed_output_rows,
         }
+        if last_trade_tx_hash:
+            cursor_payload["last_trade_tx_hash"] = last_trade_tx_hash
+        if last_trade_timestamp:
+            cursor_payload["last_trade_timestamp"] = last_trade_timestamp
         if last_src.get("blockNumber") is not None and str(last_src.get("blockNumber")) != "":
             cursor_payload["blockNumber"] = int(last_src["blockNumber"])
         if last_src.get("logIndex") is not None and str(last_src.get("logIndex")) != "":
