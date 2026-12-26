@@ -173,3 +173,90 @@ def test_resume_uses_block_and_log_index_without_replaying_repeated_tx_counterpa
     out = pl.read_csv(trades_csv)
     assert len(out) == 3  # zero replayed fills!
     assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])
+
+
+def test_interrupt_after_append_before_cursor_rename_truncates_uncommitted_tail(tmp_path, monkeypatch):
+    """Codex R2 P1: interrupting after appending fill 5 to trades.csv and before
+    atomically renaming process_cursor.json must truncate the uncommitted tail on
+    restart so three fills yield exact [1, 3, 5] instead of [1, 3, 5, 5]."""
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xtx1,90000001,5\n"
+        "1780000001,0xm,0,3000000,0xt,1001,6000000,0xtx2,90000002,6\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    plive.process_live()
+    assert pl.read_csv(trades_csv)["usd_amount"].to_list() == pytest.approx([1.0, 3.0])
+
+    # Add fill 5, simulate crash right after _write_chunk append and BEFORE cursor rename
+    with open(orders_csv, "a") as f:
+        f.write("1780000002,0xm,0,5000000,0xt,1001,10000000,0xtx3,90000003,7\n")
+
+    real_save = plive._save_process_cursor
+
+    def crash_on_cursor_save(marker):
+        raise RuntimeError("simulated power loss before cursor rename")
+
+    monkeypatch.setattr(plive, "_save_process_cursor", crash_on_cursor_save)
+    with pytest.raises(RuntimeError, match="simulated power loss"):
+        plive.process_live()
+
+    # trades.csv has uncommitted fill 5 already appended on disk while cursor is still at fill 3
+    assert len(pl.read_csv(trades_csv)) == 3
+
+    # Restore cursor save and restart: must truncate uncommitted fill 5 then rewrite cleanly once
+    monkeypatch.setattr(plive, "_save_process_cursor", real_save)
+    plive.process_live()
+    out = pl.read_csv(trades_csv)
+    assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])
+
+
+def test_interrupt_on_initial_write_before_first_cursor_commit_truncates_cleanly(tmp_path, monkeypatch):
+    """Interrupting after the very first chunk write (before cursor advances from 0)
+    must also truncate cleanly on restart with zero duplicated rows."""
+    import update_utils.process_live as plive
+
+    orders_csv = tmp_path / "orderFilled.csv"
+    trades_csv = tmp_path / "trades.csv"
+    cursor_json = tmp_path / "process_cursor.json"
+    orders_csv.write_text(
+        "timestamp,maker,makerAssetId,makerAmountFilled,taker,takerAssetId,takerAmountFilled,transactionHash,blockNumber,logIndex\n"
+        "1780000000,0xm,0,1000000,0xt,1001,2000000,0xtx1,90000001,5\n"
+        "1780000001,0xm,0,3000000,0xt,1001,6000000,0xtx2,90000002,6\n"
+        "1780000002,0xm,0,5000000,0xt,1001,10000000,0xtx3,90000003,7\n"
+    )
+    monkeypatch.setattr(plive, "ORDERS_CSV", str(orders_csv))
+    monkeypatch.setattr(plive, "TRADES_CSV", str(trades_csv))
+    monkeypatch.setattr(plive, "PROCESS_CURSOR_FILE", str(cursor_json))
+    monkeypatch.setattr(plive, "CHUNK_SIZE", 0)
+    monkeypatch.setattr(plive, "get_lean_markets", lambda: _markets())
+    monkeypatch.setattr(plive, "_discover_missing_tokens", lambda df: None)
+
+    real_save = plive._save_process_cursor
+    calls = {"n": 0}
+
+    def crash_on_second_save(marker):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_save(marker)  # initial 0-byte cursor
+        raise RuntimeError("simulated crash after first chunk write")
+
+    monkeypatch.setattr(plive, "_save_process_cursor", crash_on_second_save)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        plive.process_live()
+
+    monkeypatch.setattr(plive, "_save_process_cursor", real_save)
+    plive.process_live()
+    out = pl.read_csv(trades_csv)
+    assert out["usd_amount"].to_list() == pytest.approx([1.0, 3.0, 5.0])

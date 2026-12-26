@@ -378,3 +378,91 @@ class TestRunUpgradeCatchup:
             "next_block": uc.V2_GENESIS_BLOCK + 21,
             "to_block": uc.V2_GENESIS_BLOCK + 49,
         }
+
+    def test_upgrading_lagging_6ecf24e_checkpoint_recovers_original_boundary_without_skipping(self, tmp_path, monkeypatch):
+        """Codex R2 P1: upgrading a lagging 6ecf24e checkpoint with relative last_block=50,
+        next_block=21, and clamped to_block=20 must recover to_block=49 (last_block - 1)
+        so blocks 21..49 are fetched instead of prematurely marking exchanges complete."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        out_csv.write_text(",".join(uc.COLUMNS) + "\n")
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 50,
+            "csv_bytes": out_csv.stat().st_size,
+            "exchanges": [uc.CTF_EXCHANGE_V2],
+            "backfill": {
+                "addresses": [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+                "next_block": uc.V2_GENESIS_BLOCK + 21,
+                "to_block": uc.V2_GENESIS_BLOCK + 20,  # clamped by old 6ecf24e during lag
+            },
+        }))
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        # 1. If provider is STILL lagging at safe_height=+20, must NOT promote or skip 21..49!
+        class LagClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 40  # safe_height = +20
+            async def stream(self, query, cfg):
+                raise AssertionError("should not stream while bf_from > bf_to")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", LagClient)
+        asyncio.run(uc._run())
+        mid_state = json.loads(cur_json.read_text())
+        assert mid_state["exchanges"] == [uc.CTF_EXCHANGE_V2]
+        assert mid_state["backfill"]["next_block"] == uc.V2_GENESIS_BLOCK + 21
+        assert mid_state["backfill"]["to_block"] == uc.V2_GENESIS_BLOCK + 49
+
+        # 2. Once provider catches up past +50, must stream exact 21..49 (exclusive +50) then main +50..+60
+        recorded_queries = []
+
+        class FakeReceiver:
+            def __init__(self, batches):
+                self._batches = list(batches)
+            async def recv(self):
+                return self._batches.pop(0) if self._batches else None
+
+        class CaughtUpClient:
+            def __init__(self, cfg):
+                pass
+            async def get_height(self):
+                return uc.V2_GENESIS_BLOCK + 80  # safe_height = +60
+            async def stream(self, query, cfg):
+                recorded_queries.append((query.from_block, query.to_block, list(query.logs[0].address)))
+                if len(recorded_queries) == 1:
+                    bn = uc.V2_GENESIS_BLOCK + 35
+                    log = _make_log(side=0, token_id=999, maker_amt=1_000_000, taker_amt=2_000_000, block_number=bn, log_index=1)
+                    return FakeReceiver([types.SimpleNamespace(
+                        next_block=uc.V2_GENESIS_BLOCK + 50,
+                        data=types.SimpleNamespace(
+                            blocks=[types.SimpleNamespace(number=bn, timestamp=1_780_000_500)],
+                            logs=[log],
+                        ),
+                    )])
+                return FakeReceiver([types.SimpleNamespace(
+                    next_block=uc.V2_GENESIS_BLOCK + 61,
+                    data=types.SimpleNamespace(blocks=[], logs=[]),
+                )])
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", CaughtUpClient)
+        asyncio.run(uc._run())
+
+        assert recorded_queries[0] == (
+            uc.V2_GENESIS_BLOCK + 21,
+            uc.V2_GENESIS_BLOCK + 50,
+            [uc.NEGRISK_EXCHANGE_V2, uc.EXCHANGE_V3],
+        )
+        assert recorded_queries[1] == (
+            uc.V2_GENESIS_BLOCK + 50,
+            uc.V2_GENESIS_BLOCK + 61,
+            list(uc.EXCHANGE_CONTRACTS),
+        )
+        final_state = json.loads(cur_json.read_text())
+        assert final_state["exchanges"] == list(uc.EXCHANGE_CONTRACTS)
+        assert "backfill" not in final_state
+        assert final_state["last_block"] == uc.V2_GENESIS_BLOCK + 61

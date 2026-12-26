@@ -283,16 +283,24 @@ def _pending_backfill_plan(state: dict) -> Optional[dict]:
     missing = [a for a in EXCHANGE_CONTRACTS if a not in covered]
     if not missing:
         return None
+    expected_to = start_block - 1
     bf = state.get("backfill")
     if isinstance(bf, dict) and set(bf.get("addresses") or []) == set(missing):
         next_b = bf.get("next_block")
         to_b = bf.get("to_block")
-        if isinstance(next_b, int) and isinstance(to_b, int) and next_b >= V2_GENESIS_BLOCK and to_b >= V2_GENESIS_BLOCK:
-            return {"addresses": missing, "from_block": next_b, "to_block": to_b}
+        if isinstance(next_b, int) and next_b >= V2_GENESIS_BLOCK:
+            # Recover original boundary from last_block - 1 whenever an older lagging
+            # checkpoint (e.g. 6ecf24e) persisted a clamped to_block < last_block - 1.
+            recovered_to = (
+                max(to_b, expected_to)
+                if isinstance(to_b, int) and to_b >= V2_GENESIS_BLOCK
+                else expected_to
+            )
+            return {"addresses": missing, "from_block": next_b, "to_block": recovered_to}
     return {
         "addresses": missing,
         "from_block": V2_GENESIS_BLOCK,
-        "to_block": start_block - 1,
+        "to_block": expected_to,
     }
 
 

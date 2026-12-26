@@ -193,6 +193,8 @@ def _save_process_cursor(marker: dict) -> None:
     tmp = PROCESS_CURSOR_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(marker, f)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, PROCESS_CURSOR_FILE)
 
 
@@ -201,15 +203,29 @@ def _last_processed_marker():
         try:
             with open(PROCESS_CURSOR_FILE, encoding="utf-8") as f:
                 saved = json.load(f)
-            if isinstance(saved, dict) and (
+        except Exception:
+            saved = None
+        if isinstance(saved, dict):
+            out_bytes = saved.get("output_bytes")
+            if isinstance(out_bytes, int) and out_bytes >= 0:
+                cur_size = os.path.getsize(TRADES_CSV)
+                if cur_size > out_bytes:
+                    os.truncate(TRADES_CSV, out_bytes)
+                    print(f"🧹 Discarded {cur_size - out_bytes:,} uncommitted bytes from {TRADES_CSV}")
+                elif cur_size < out_bytes:
+                    raise RuntimeError(
+                        f"{TRADES_CSV} ({cur_size:,} bytes) is shorter than committed cursor "
+                        f"({out_bytes:,} bytes); refusing to resume over truncated output"
+                    )
+                if out_bytes == 0 and saved.get("orders_rows_processed") == 0:
+                    return None
+            if (
                 (saved.get("blockNumber") is not None and saved.get("logIndex") is not None)
                 or saved.get("transactionHash")
             ):
                 if saved.get("timestamp") is not None:
                     saved["timestamp"] = pd.to_datetime(saved["timestamp"])
                 return saved
-        except Exception:
-            pass
     if not os.path.exists(TRADES_CSV):
         return None
     last_line = _read_last_line(TRADES_CSV).strip()
@@ -305,12 +321,19 @@ def _accumulate(reader, target_rows: int):
     return parts[0] if len(parts) == 1 else pl.concat(parts)
 
 
-def _write_chunk(trades: pl.DataFrame, first_write: bool) -> None:
-    if first_write and not os.path.isfile(TRADES_CSV):
-        trades.write_csv(TRADES_CSV)
-    else:
-        with open(TRADES_CSV, mode="a") as f:
-            trades.write_csv(f, include_header=False)
+def _write_chunk(trades: pl.DataFrame, first_write: bool) -> int:
+    os.makedirs(os.path.dirname(TRADES_CSV) or ".", exist_ok=True)
+    if first_write and (not os.path.isfile(TRADES_CSV) or os.path.getsize(TRADES_CSV) == 0):
+        with open(TRADES_CSV, mode="wb") as f:
+            trades.write_csv(f)
+            f.flush()
+            os.fsync(f.fileno())
+            return os.fstat(f.fileno()).st_size
+    with open(TRADES_CSV, mode="ab") as f:
+        trades.write_csv(f, include_header=False)
+        f.flush()
+        os.fsync(f.fileno())
+        return os.fstat(f.fileno()).st_size
 
 
 def process_live() -> None:
@@ -357,7 +380,7 @@ def process_live() -> None:
 
     resumed = last is None
     total_written = 0
-    first_write = not os.path.isfile(TRADES_CSV)
+    first_write = (not os.path.isfile(TRADES_CSV)) or (os.path.getsize(TRADES_CSV) == 0)
     rows_seen = 0
 
     while True:
@@ -414,7 +437,11 @@ def process_live() -> None:
 
         last_src = chunk.row(-1, named=True)
         trades_chunk = _processed_df(chunk, markets_df)
-        _write_chunk(trades_chunk, first_write=first_write)
+        if first_write and last is None and not os.path.isfile(PROCESS_CURSOR_FILE):
+            # Checkpoint 0 committed output bytes before writing the very first chunk so
+            # an interrupt between write and cursor rename truncates the uncommitted tail.
+            _save_process_cursor({"output_bytes": 0, "orders_rows_processed": 0})
+        committed_bytes = _write_chunk(trades_chunk, first_write=first_write)
         first_write = False
         total_written += len(trades_chunk)
         cursor_payload = {
@@ -423,6 +450,7 @@ def process_live() -> None:
             "maker": str(last_src["maker"]),
             "taker": str(last_src["taker"]),
             "orders_rows_processed": rows_seen,
+            "output_bytes": committed_bytes,
         }
         if last_src.get("blockNumber") is not None and str(last_src.get("blockNumber")) != "":
             cursor_payload["blockNumber"] = int(last_src["blockNumber"])
