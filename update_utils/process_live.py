@@ -266,6 +266,15 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
             )
 
     expected_rows = saved.get("output_rows")
+    if not _is_strict_int(expected_rows):
+        # Legacy pre-R6 checkpoints (e.g. 3ee0958) lack output_rows; _processed_df is strictly 1-to-1
+        # with orderFilled.csv so orders_rows_processed gives the exact expected committed trade row count.
+        expected_rows = saved.get("orders_rows_processed")
+    elif _is_strict_int(saved.get("orders_rows_processed")) and expected_rows != saved["orders_rows_processed"]:
+        raise RuntimeError(
+            f"Malformed process cursor {PROCESS_CURSOR_FILE}: output_rows ({expected_rows}) "
+            f"contradicts orders_rows_processed ({saved['orders_rows_processed']}); refusing to truncate"
+        )
     if offset == len(header):
         if expected_rows == 0:
             return
@@ -313,7 +322,7 @@ def _validate_trades_csv_prefix(path: str, offset: int, saved: dict) -> None:
         if actual_rows != expected_rows:
             raise RuntimeError(
                 f"Malformed process cursor {PROCESS_CURSOR_FILE}: committed prefix at {offset} has "
-                f"{actual_rows} rows, expected output_rows={expected_rows}; refusing to truncate"
+                f"{actual_rows} rows, expected {expected_rows}; refusing to truncate"
             )
 
 

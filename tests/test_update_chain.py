@@ -646,3 +646,58 @@ class TestRunUpgradeCatchup:
         assert rows[0] == uc.COLUMNS
         assert len(rows) == 2
         assert len(rows[1]) == len(uc.COLUMNS)
+
+    def test_codex_r7_rejects_truncating_committed_row_uncommitted_legacy_tail_and_9col_header(self, tmp_path, monkeypatch):
+        """Codex R7 P1 #2:
+        1) A valid row boundary inside committed data MUST NOT silently drop row 2.
+        2) A complete uncommitted legacy tail (blockNumber >= last_block) MUST NOT be adopted & duplicated.
+        3) A 9-column header MUST be rejected (only exact 8-col or 10-col schemas allowed)."""
+        import asyncio
+        cur_json = tmp_path / "cursor_state.json"
+        out_csv = tmp_path / "orderFilled.csv"
+        monkeypatch.setattr(uc, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(uc, "OUTPUT_FILE", str(out_csv))
+        monkeypatch.setattr(uc, "CURSOR_FILE", str(cur_json))
+        monkeypatch.setenv("HYPERSYNC_API", "test-token")
+
+        class NeverCalledClient:
+            def __init__(self, cfg):
+                raise AssertionError("HyperSync must not be called on boundary/schema violation")
+
+        monkeypatch.setattr(uc.hypersync, "HypersyncClient", NeverCalledClient)
+
+        # 1. Valid row boundary inside committed data (row 2 has block < last_block) -> MUST NOT drop row 2!
+        hdr_s = ",".join(uc.COLUMNS) + "\n"
+        r1 = f"2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh1,{uc.V2_GENESIS_BLOCK + 5},1\n"
+        r2 = f"2026-01-01 00:00:01,0xm,0,2,0xt,1,2,0xh2,{uc.V2_GENESIS_BLOCK + 8},2\n"
+        out_csv.write_text(hdr_s + r1 + r2)
+        before_bytes = out_csv.read_bytes()
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "csv_bytes": len((hdr_s + r1).encode()),
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="falls inside committed data"):
+            asyncio.run(uc._run())
+        assert out_csv.read_bytes() == before_bytes
+
+        # 2. Complete uncommitted legacy tail (final row blockNumber >= last_block without csv_bytes) -> reject!
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 8,  # row 2 IS at +8 (uncommitted!)
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="uncommitted tail"):
+            asyncio.run(uc._run())
+        assert out_csv.read_bytes() == before_bytes
+
+        # 3. 9-column header (missing logIndex) -> MUST be rejected (never accept 8-col appends onto 9-col header)!
+        hdr9 = ",".join(uc.COLUMNS[:9]) + "\n"
+        r9 = f"2026-01-01 00:00:00,0xm,0,1,0xt,1,1,0xh1,{uc.V2_GENESIS_BLOCK + 5}\n"
+        out_csv.write_text(hdr9 + r9)
+        cur_json.write_text(json.dumps({
+            "last_block": uc.V2_GENESIS_BLOCK + 10,
+            "csv_bytes": out_csv.stat().st_size,
+            "exchanges": list(uc.EXCHANGE_CONTRACTS),
+        }))
+        with pytest.raises(RuntimeError, match="exact 8-column or 10-column schema"):
+            asyncio.run(uc._run())

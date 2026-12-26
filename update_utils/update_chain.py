@@ -208,8 +208,25 @@ def _read_last_line_before(path: str, offset: int) -> str:
         return buf[:end].decode("utf-8", errors="replace")
 
 
-def _validate_csv_boundary(path: str, offset: Optional[int] = None) -> list[str]:
-    """Verify CSV header, newline row boundary, and final row column count at `offset` (or EOF) BEFORE appending/truncating."""
+def _read_first_line_at(path: str, offset: int) -> tuple[str, bool]:
+    """Read the first line starting at byte `offset`; returns `(line_text, newline_terminated)`."""
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        raw = fh.readline()
+    if not raw:
+        return "", False
+    return raw.rstrip(b"\r\n").decode("utf-8", errors="replace"), raw.endswith(b"\n")
+
+
+def _validate_csv_boundary(
+    path: str,
+    offset: Optional[int] = None,
+    *,
+    start_block: Optional[int] = None,
+    backfill_plan: Optional[dict] = None,
+) -> list[str]:
+    """Verify exact CSV schema (8- or 10-column), newline row boundary, final committed row, and
+    uncommitted tail block boundaries at `offset` (or EOF) BEFORE appending or truncating."""
     file_size = os.path.getsize(path)
     end_off = file_size if offset is None else offset
     with open(path, "rb") as fh:
@@ -217,9 +234,9 @@ def _validate_csv_boundary(path: str, offset: Optional[int] = None) -> list[str]
         if not header or not header.endswith(b"\n"):
             raise RuntimeError(f"Malformed CSV header in {path}; refusing to resume or truncate")
         hdr_cols = next(csv.reader([header.decode("utf-8", errors="replace")]), [])
-        if len(hdr_cols) < 8 or hdr_cols[:8] != COLUMNS[:8]:
+        if hdr_cols != COLUMNS and hdr_cols != COLUMNS[:8]:
             raise RuntimeError(
-                f"Malformed CSV header in {path}: unexpected columns {hdr_cols!r}"
+                f"Malformed CSV header in {path}: expected exact 8-column or 10-column schema, got {hdr_cols!r}"
             )
         if end_off < len(header):
             raise RuntimeError(
@@ -230,6 +247,8 @@ def _validate_csv_boundary(path: str, offset: Optional[int] = None) -> list[str]
             raise RuntimeError(
                 f"Malformed cursor csv_bytes ({end_off}) does not align to a row boundary in {path}"
             )
+    has_blk_col = ("blockNumber" in hdr_cols and "logIndex" in hdr_cols)
+    blk_idx = hdr_cols.index("blockNumber") if has_blk_col else -1
     if end_off > len(header):
         last_line = _read_last_line_before(path, end_off).strip()
         if not last_line:
@@ -240,6 +259,39 @@ def _validate_csv_boundary(path: str, offset: Optional[int] = None) -> list[str]
                 f"Malformed CSV in {path}: torn final row before byte {end_off} "
                 f"(expected {len(hdr_cols)} columns, got {len(row)})"
             )
+        if has_blk_col and start_block is not None:
+            try:
+                last_bn = int(row[blk_idx])
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Malformed CSV in {path}: non-integer blockNumber before byte {end_off}"
+                ) from exc
+            if last_bn >= start_block:
+                raise RuntimeError(
+                    f"Malformed cursor / uncommitted tail in {path}: final row blockNumber={last_bn} >= "
+                    f"cursor last_block={start_block}; refusing to adopt uncommitted rows and duplicate fills"
+                )
+    if file_size > end_off and has_blk_col and start_block is not None:
+        # Before truncating bytes past `end_off`, verify the tail does NOT begin with an already-committed row!
+        next_line, has_nl = _read_first_line_at(path, end_off)
+        if has_nl and next_line.strip():
+            next_row = next(csv.reader([next_line]), [])
+            if len(next_row) == len(hdr_cols):
+                try:
+                    next_bn = int(next_row[blk_idx])
+                except Exception:
+                    next_bn = None
+                resume_floor = (
+                    int(backfill_plan["from_block"])
+                    if isinstance(backfill_plan, dict) and backfill_plan.get("from_block") is not None
+                    else int(start_block)
+                )
+                if next_bn is not None and next_bn < resume_floor:
+                    raise RuntimeError(
+                        f"Malformed cursor csv_bytes ({end_off}) falls inside committed data in {path}: "
+                        f"following row has blockNumber={next_bn} < resume boundary {resume_floor}; "
+                        "refusing to truncate committed fills"
+                    )
     return hdr_cols
 
 
@@ -501,10 +553,20 @@ async def _run() -> None:
                     f"{OUTPUT_FILE} ({cur_sz:,} bytes) is shorter than committed cursor "
                     f"({committed_bytes:,} bytes); refusing to append over truncated output"
                 )
-            _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
+            _validate_csv_boundary(
+                OUTPUT_FILE,
+                committed_bytes,
+                start_block=start_block,
+                backfill_plan=backfill_plan,
+            )
         elif has_cursor:
-            # Legacy cursor without csv_bytes: verify existing CSV ends cleanly on a complete row!
-            _validate_csv_boundary(OUTPUT_FILE, cur_sz)
+            # Legacy cursor without csv_bytes: verify exact schema, complete final row, and no uncommitted tail!
+            _validate_csv_boundary(
+                OUTPUT_FILE,
+                cur_sz,
+                start_block=start_block,
+                backfill_plan=backfill_plan,
+            )
         else:
             raise RuntimeError(
                 f"{OUTPUT_FILE} already exists ({cur_sz:,} bytes) without {CURSOR_FILE}; "
@@ -553,13 +615,23 @@ async def _run() -> None:
                     f"{OUTPUT_FILE} ({size:,} bytes) is shorter than committed cursor "
                     f"({committed_bytes:,} bytes); refusing to append over truncated output"
                 )
-            hdr = _validate_csv_boundary(OUTPUT_FILE, committed_bytes)
+            hdr = _validate_csv_boundary(
+                OUTPUT_FILE,
+                committed_bytes,
+                start_block=start_block,
+                backfill_plan=backfill_plan,
+            )
             if size > committed_bytes:
                 os.truncate(OUTPUT_FILE, committed_bytes)
                 print(f"[{_now()}] Discarded {size - committed_bytes:,} bytes from an interrupted batch")
         elif os.path.isfile(CURSOR_FILE):
-            # Migrate legacy cursor without csv_bytes ONLY after verifying complete trailing row!
-            hdr = _validate_csv_boundary(OUTPUT_FILE, size)
+            # Migrate legacy cursor without csv_bytes ONLY after verifying exact schema & committed boundary!
+            hdr = _validate_csv_boundary(
+                OUTPUT_FILE,
+                size,
+                start_block=start_block,
+                backfill_plan=backfill_plan,
+            )
             _save_cursor(start_block, size, exchanges=covered, backfill=state.get("backfill"))
             committed_bytes = size
         else:
